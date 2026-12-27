@@ -1,13 +1,18 @@
 """Instagram professional-account publishing client (Meta Graph API).
 
-Docs checked 2026-12-26:
+Docs checked 2026-12-27:
   https://developers.facebook.com/documentation/instagram-platform/content-publishing
+  https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/ig-container
   - POST /<IG_ID>/media        (image_url, caption)
+  - GET  /<container-id>?fields=status_code,status
+    status_code: IN_PROGRESS | FINISHED | ERROR | EXPIRED | PUBLISHED
+    Only FINISHED may be published; wait about 30s, check about once/minute
+    for up to 5 minutes.
   - POST /<IG_ID>/media_publish (creation_id)
   - Scopes (Facebook Login flow): instagram_basic, instagram_content_publish
     (Instagram Login flow: instagram_business_basic, instagram_business_content_publish)
-  - Image: JPEG only, public URL.
-  - 50 posts / 24h (API reference) or 100 / 24h (guide); our default is 1/day.
+  - Image: JPEG only, public URL; aspect ratio 4:5 to 1.91:1.
+  - 100 posts / rolling 24h (guide; older reference says 50); our default 1/day.
 """
 
 from __future__ import annotations
@@ -21,6 +26,9 @@ class InstagramClient(PlatformClient):
     max_caption_len = 2200
     media_max_bytes = 8 * 1024 * 1024
     allowed_content_types = ("image/jpeg",)
+    min_width = 320
+    min_aspect = 0.8   # 4:5
+    max_aspect = 1.91  # 1.91:1
 
     def _api_root(self) -> str:
         # Optional override for Instagram Login (graph.instagram.com) deployments.
@@ -64,6 +72,36 @@ class InstagramClient(PlatformClient):
                              "access_token": "<IG_ACCESS_TOKEN redacted>"},
                 },
             ],
+            "status_checks": [
+                {
+                    "method": "GET",
+                    "url": f"{root}/<ig-container-id>",
+                    "query": {"fields": "status_code,status",
+                              "access_token": "<IG_ACCESS_TOKEN redacted>"},
+                    "poll": {
+                        "wait_after_create_seconds": self.settings.container_poll_interval_seconds,
+                        "max_checks": self.settings.container_poll_max_checks,
+                        "publish_only_when": ["FINISHED"],
+                        "published_handling": (
+                            "PUBLISHED means the media was already published; do not call "
+                            "media_publish again, mark verify_required for a human"
+                        ),
+                    },
+                }
+            ],
+        }
+
+    def _status(self, container_id: str, token: str) -> dict:
+        info = self._get_json(
+            f"{self._api_root()}/{container_id}",
+            {"fields": "status_code,status", "access_token": token},
+            step="container_status",
+        )
+        status = str(info.get("status_code") or "").upper()
+        return {
+            "status": status,
+            "detail": info.get("status"),
+            "raw_container": container_id,
         }
 
     def publish(self, req: PlatformRequest, *, existing_container_id: str | None = None,
@@ -79,6 +117,8 @@ class InstagramClient(PlatformClient):
                     step="create_container",
                 )
             except PlatformError as e:
+                # A container by itself is not a published post; retrying create
+                # cannot duplicate a post.
                 e.ambiguous = False
                 raise
             container_id = str(created.get("id") or "")
@@ -87,7 +127,35 @@ class InstagramClient(PlatformClient):
                                     retryable=True, code="bad_response")
             if on_container:
                 on_container(container_id)
-        published = self._post_form(
+
+        status, info = self._poll_container(lambda: self._status(container_id, token))
+        if status == "PUBLISHED":
+            # Never call media_publish again: the media already exists.
+            raise PlatformError(
+                f"instagram container {container_id} is already PUBLISHED; verify manually",
+                retryable=False, ambiguous=True, code="container_already_published",
+                container_status=status,
+            )
+        if status == "ERROR":
+            detail = info.get("detail") or "container error"
+            raise PlatformError(
+                f"instagram container {container_id} failed: {detail}",
+                retryable=True, reset_container=True, code="container_error",
+                container_status=status,
+            )
+        if status == "EXPIRED":
+            raise PlatformError(
+                f"instagram container {container_id} expired before publish",
+                retryable=True, reset_container=True, code="container_expired",
+                container_status=status,
+            )
+        if status != "FINISHED":
+            raise PlatformError(
+                f"instagram container {container_id} not ready: status={status}",
+                retryable=True, reset_container=False, code="container_not_ready",
+                container_status=status,
+            )
+        published = self._post_publish_form(
             self._endpoint("media_publish"),
             {"creation_id": container_id, "access_token": token},
             step="publish",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta
 
 from .config import Settings, local_now
@@ -68,15 +69,30 @@ class Publisher:
         return build_client(platform, env=self.env, transport=self.transport, settings=self.settings)
 
     def publish_due(self, platforms: tuple[str, ...], now: datetime, *,
-                    dry_run: bool = True) -> dict:
+                    dry_run: bool = True, verify_media: bool = False) -> dict:
         now = local_now(self.settings, now)
+        recovered = self.store.recover_stale_publishing(
+            now, self.settings.publishing_stale_seconds,
+        )
+        recovered_counts: Counter = Counter()
+        for post_id in recovered:
+            post = self.store.get_post(post_id)
+            if post is not None:
+                recovered_counts[post.platform] += 1
         report: dict = {}
         for platform in platforms:
-            report[platform] = self._publish_platform(platform, now, dry_run=dry_run)
+            summary = self._publish_platform(
+                platform, now, dry_run=dry_run, verify_media=verify_media,
+            )
+            summary["recovered_stale"] = recovered_counts.get(platform, 0)
+            report[platform] = summary
         return report
 
-    def _publish_platform(self, platform: str, now: datetime, *, dry_run: bool) -> dict:
+    def _publish_platform(self, platform: str, now: datetime, *,
+                          dry_run: bool, verify_media: bool = False) -> dict:
         due_posts = self.store.due_for_publish(now, platform)
+        limit = max(1, int(self.settings.per_platform_per_day))
+        posted_today = self.store.posted_count_on(platform, now.date(), now.tzinfo)
         summary = {
             "due": len(due_posts),
             "dry_run_preview": 0,
@@ -84,8 +100,13 @@ class Publisher:
             "retry_scheduled": 0,
             "failed": 0,
             "verify_required": 0,
+            "verify_failed": 0,
             "blocked_missing_credentials": 0,
+            "deferred_daily_limit": 0,
+            "recovered_stale": 0,
             "skipped": 0,
+            "daily_limit": limit,
+            "posted_today_before_run": posted_today,
             "items": [],
         }
         if not due_posts:
@@ -94,19 +115,42 @@ class Publisher:
         creds = client.credential_status()
         for post in due_posts:
             req = _post_request(post, title=str(post.meta.get("title") or ""))
+            if posted_today >= limit:
+                summary["deferred_daily_limit"] += 1
+                summary["items"].append({
+                    "post_id": post.id, "meme_id": post.meme_id,
+                    "status": "deferred_daily_limit",
+                    "posted_today": posted_today, "daily_limit": limit,
+                })
+                continue
             if dry_run:
                 try:
                     payload = client.dry_run_payload(req)
                     status = "dry_run_preview"
                     summary["dry_run_preview"] += 1
+                    verification = None
+                    if verify_media:
+                        try:
+                            info = client.preflight_media(req)
+                            verification = {"ok": True, **info}
+                        except PlatformError as ve:
+                            verification = {
+                                "ok": False, "error": str(ve), "code": ve.code,
+                                "retryable": ve.retryable,
+                            }
+                            status = "media_verification_failed"
+                            summary["dry_run_preview"] -= 1
+                            summary["verify_failed"] += 1
                 except PlatformError as e:
                     payload = {"error": str(e), "code": e.code}
                     status = "invalid_request"
                     summary["failed"] += 1
+                    verification = None
                 summary["items"].append({
                     "post_id": post.id, "meme_id": post.meme_id, "status": status,
                     "attempts": post.attempts, "next_attempt_at": post.next_attempt_at,
                     "payload": payload, "missing_credentials": creds["missing"],
+                    "media_verification": verification,
                 })
                 continue
             if not creds["complete"]:
@@ -127,6 +171,8 @@ class Publisher:
                 continue
             outcome = self._attempt(client, post, now)
             summary[outcome["status"]] = summary.get(outcome["status"], 0) + 1
+            if outcome["status"] == "posted":
+                posted_today += 1
             summary["items"].append(outcome)
         return summary
 
@@ -169,6 +215,8 @@ class Publisher:
                 "last_error": error_text,
                 "updated_at": finished,
             }
+            if e.reset_container:
+                fields["remote_container_id"] = None
             if e.ambiguous:
                 # The remote side may have accepted the post. Do not auto-retry
                 # or re-publish: require a human to check the platform first.
@@ -196,5 +244,7 @@ class Publisher:
                 "post_id": post.id, "meme_id": post.meme_id, "status": outcome_status,
                 "attempt": attempt_no, "error": error_text,
                 "http_status": e.status, "retryable": e.retryable,
-                "ambiguous": e.ambiguous, "next_attempt_at": fields.get("next_attempt_at"),
+                "ambiguous": e.ambiguous, "container_status": e.container_status,
+                "reset_container": e.reset_container,
+                "next_attempt_at": fields.get("next_attempt_at"),
             }

@@ -140,11 +140,69 @@ class RankTests(unittest.TestCase):
         self.assertIn("description", missing)
         self.assertNotIn("title", missing)
 
-    def test_low_meme_format_penalized(self):
-        good = cand("good", title="上班好累", tags=["反應圖"])
-        low = cand("low", title="上班好累", tags=["反應圖", "遊戲截圖"])
+    def test_low_meme_format_excluded(self):
+        good = cand("good", title="上班好累", tags=["反應圖", "搞笑"])
+        low = cand("low", title="上班好累", tags=["反應圖", "搞笑", "遊戲截圖"])
         r = rank_candidates([good, low], "threads", now=NOW, recent_days=30, settings=self.settings)
         self.assertEqual(r.chosen.id, "good")
+        self.assertGreaterEqual(r.excluded.get("low_meme_format", 0), 1)
+        # Disabling the low-format filter lets it through but keeps a penalty note.
+        r2 = rank_candidates(
+            [good, low], "threads", now=NOW, recent_days=30,
+            settings=Settings(exclude_low_meme_format=False),
+        )
+        self.assertEqual(r2.chosen.id, "good")
+        self.assertIn("low_meme_format", r2.breakdown)
+
+    def test_reaction_tag_alone_is_not_strong_meme_signal(self):
+        weak = cand("weak", title="上班好累", ocr_text="", description="", tags=["反應圖"])
+        strong = cand("strong", title="上班好累", tags=["反應圖", "搞笑"])
+        r = rank_candidates([weak, strong], "threads", now=NOW, recent_days=30, settings=self.settings)
+        self.assertEqual(r.chosen.id, "strong")
+        self.assertGreaterEqual(r.excluded.get("no_meme_signal", 0), 1)
+        self.assertTrue(r.breakdown["strong_meme_signal"])
+        self.assertIn("搞笑", r.breakdown["meme_signal_tags"])
+        # Reaction tag plus a real OCR punchline is enough.
+        caption_meme = cand(
+            "captionmeme", title="上班好累", ocr_text="這我也不知道",
+            description="", tags=["反應圖", "手機"],
+        )
+        r_ocr = rank_candidates([caption_meme], "threads", now=NOW, recent_days=30,
+                                settings=self.settings)
+        self.assertEqual(r_ocr.chosen.id, "captionmeme")
+        self.assertTrue(r_ocr.labels["strong_meme_signal"])
+        # Strong meme text in title/description also qualifies.
+        text_only = cand("textonly", title="今天笑死", description="同事传来的", tags=["職場"])
+        r2 = rank_candidates([text_only], "threads", now=NOW, recent_days=30, settings=self.settings)
+        self.assertEqual(r2.chosen.id, "textonly")
+
+    def test_non_meme_title_prefixes_filtered(self):
+        rows = [
+            cand("discuss", title="[討論] 大家覺得呢", tags=["反應圖", "搞笑"]),
+            cand("reply", title="Re: 上班好累", tags=["反應圖", "搞笑"]),
+            cand("ok", title="上班好累", tags=["反應圖", "搞笑"]),
+        ]
+        r = rank_candidates(rows, "threads", now=NOW, recent_days=30, settings=self.settings)
+        self.assertEqual(r.chosen.id, "ok")
+        self.assertGreaterEqual(r.excluded.get("not_meme_title_prefix", 0), 2)
+
+    def test_low_meme_title_format_excluded(self):
+        rows = [
+            cand("rank", title="本週動漫排行榜出爐", tags=["反應圖", "搞笑"]),
+            cand("ok", title="上班好累", tags=["反應圖", "搞笑"]),
+        ]
+        r = rank_candidates(rows, "threads", now=NOW, recent_days=30, settings=self.settings)
+        self.assertEqual(r.chosen.id, "ok")
+        self.assertGreaterEqual(r.excluded.get("low_meme_format", 0), 1)
+
+    def test_risk_keywords_extended(self):
+        for title in ("人妻日常", "偷拍視角", "外流影片", "調教日記"):
+            res = rank_candidates(
+                [cand("risky", title=title, tags=["反應圖", "搞笑"])],
+                "threads", now=NOW, recent_days=30, settings=self.settings,
+            )
+            self.assertIsNone(res.chosen, title)
+            self.assertGreaterEqual(res.excluded.get("risk_filtered", 0), 1)
 
     def test_dedup_known_ids_phash_and_cross_platform(self):
         rows = [cand("m1", like_count=0), cand("m2", like_count=1), cand("m3", like_count=2)]
@@ -206,6 +264,66 @@ class SelectForDayTests(unittest.TestCase):
         results2 = select_for_day([cand("a"), cand("b", like_count=1)], ("threads",), now=now,
                                   store=self.store, settings=self.settings)
         self.assertEqual(results2[0].chosen.id, "b")
+
+    def test_media_validator_falls_back_to_next_candidate(self):
+        seen = []
+
+        def validator(platform, candidate):
+            seen.append((platform, candidate.id))
+            if candidate.id == "a":
+                return {"ok": False, "error": "bad image", "code": "invalid_image"}
+            return {"ok": True, "format": "jpeg", "width": 800, "height": 600}
+
+        candidates = [cand("a", like_count=100), cand("b", like_count=10)]
+        results = select_for_day(
+            candidates, ("threads",), now=NOW, store=self.store, settings=self.settings,
+            media_validator=validator,
+        )
+        self.assertEqual(seen, [("threads", "a"), ("threads", "b")])
+        chosen = results[0]
+        self.assertEqual(chosen.chosen.id, "b")
+        self.assertTrue(chosen.media_verification["ok"])
+        self.assertEqual(chosen.excluded.get("media_verification_failed"), 1)
+        self.assertEqual(
+            chosen.media_verification["rejected_before"][0]["meme_id"], "a",
+        )
+
+    def test_media_validator_all_fail_leaves_platform_empty(self):
+        def validator(platform, candidate):
+            return {"ok": False, "error": "bad image", "code": "invalid_image"}
+
+        results = select_for_day(
+            [cand("a"), cand("b")], ("threads",), now=NOW, store=self.store,
+            settings=self.settings, media_validator=validator, max_verify_tries=8,
+        )
+        self.assertIsNone(results[0].chosen)
+        self.assertGreaterEqual(results[0].excluded.get("media_verification_failed", 0), 2)
+
+    def test_media_validator_failure_does_not_block_other_platforms(self):
+        def validator(platform, candidate):
+            if platform == "instagram":
+                return {"ok": False, "error": "not jpeg", "code": "media_content_type"}
+            return {"ok": True, "format": "jpeg"}
+
+        results = select_for_day(
+            [cand("a"), cand("b")], ("threads", "instagram"), now=NOW,
+            store=self.store, settings=self.settings, media_validator=validator,
+        )
+        self.assertEqual(results[0].chosen.id, "a")
+        self.assertIsNone(results[1].chosen)
+
+    def test_backlog_helper_and_known_ids(self):
+        self.store.add_post(SocialPost(
+            id="old", platform="threads", meme_id="x", meme_phash="ph_x",
+            run_date=date(2026, 12, 24), status="pending_review", caption="c",
+            image_url="https://pub.test/x.jpg", target_url="https://tw-meme.com/meme/x",
+            idempotency_key="threads:x",
+        ))
+        self.assertTrue(self.store.has_backlog("threads", NOW.date()))
+        results = select_for_day([cand("a")], ("threads",), now=NOW, store=self.store,
+                                 settings=self.settings)
+        # New day's run_date is free even though an old pending row exists.
+        self.assertEqual(results[0].chosen.id, "a")
 
     def test_known_meme_ids_avoid_reposting_same_platform(self):
         post = SocialPost(

@@ -75,8 +75,93 @@ class TaxonomyTests(unittest.TestCase):
         res = classify({"title": "遊戲畫面", "tags": ["遊戲截圖"]})
         self.assertTrue(res.low_meme_format)
         self.assertFalse(res.meme_signal)
+        self.assertFalse(res.strong_meme_signal)
         res2 = classify({"title": "同事傳來的圖", "description": "笑死", "tags": ["遊戲截圖"]})
         self.assertTrue(res2.meme_signal)
+        self.assertTrue(res2.strong_meme_signal)
+        self.assertTrue(res2.low_meme_format)
+
+    def test_strong_signal_requires_real_meme_tag_not_reaction_tag(self):
+        res = classify({"title": "上班好累", "tags": ["反應圖"]})
+        self.assertTrue(res.meme_signal)
+        self.assertFalse(res.strong_meme_signal)
+        res2 = classify({"title": "上班好累", "tags": ["反應圖", "搞笑"]})
+        self.assertTrue(res2.strong_meme_signal)
+        res3 = classify({"title": "這圖有梗", "tags": ["職場"]})
+        self.assertTrue(res3.strong_meme_signal)
+
+    def test_low_meme_title_and_tags_detected(self):
+        for title, tags in (
+            ("本週排行榜", ["反應圖"]),
+            ("人氣投票開始", ["反應圖"]),
+            ("抽卡結果", ["反應圖"]),
+            ("商店頁面截圖", ["反應圖"]),
+            ("普通標題", ["反應圖", "卡池"]),
+            ("普通標題", ["反應圖", "數據圖表"]),
+            ("普通標題", ["反應圖", "影片截圖"]),
+            ("普通標題", ["遊戲梗圖", "遊戲功能介紹"]),
+            ("普通標題", ["反應圖", "遊戲"]),
+            ("普通標題", ["反應圖", "開箱"]),
+            ("普通標題", ["反應圖", "語錄"]),
+            ("普通標題", ["反應圖", "障礙者手帳"]),
+        ):
+            res = classify({"title": title, "tags": tags})
+            self.assertTrue(res.low_meme_format, (title, tags))
+
+    def test_compound_tags_split_and_substrings_not_strong(self):
+        combined = classify({"title": "日常", "tags": ["反差、誇張、迷因、吐槽、偽裝"]})
+        self.assertTrue(combined.strong_meme_signal)
+        noise = classify({"title": "日常", "tags": ["迷因角色", "惡魔"]})
+        self.assertFalse(noise.strong_meme_signal)
+        self.assertFalse(noise.low_meme_format)
+        game = classify({"title": "遊戲介紹", "tags": ["遊戲梗圖", "遊戲功能介紹"]})
+        self.assertFalse(game.strong_meme_signal)
+        self.assertTrue(game.low_meme_format)
+
+    def test_raw_comic_without_core_meme_tag_is_low_format(self):
+        raw = classify({
+            "title": "[閒聊] 漫畫第215話",
+            "description": "一張黑白漫畫分鏡，描繪了故事背景",
+            "tags": ["漫畫分鏡", "反應圖", "廚師"],
+        })
+        self.assertTrue(raw.low_meme_format)
+        funny = classify({
+            "title": "同事的圖",
+            "description": "一張四格漫畫，展現誤解與笑點",
+            "tags": ["漫畫", "搞笑", "迷因"],
+        })
+        self.assertFalse(funny.low_meme_format)
+        self.assertTrue(funny.strong_meme_signal)
+
+    def test_video_screenshot_and_social_post_low_format(self):
+        bili = classify({
+            "title": "[閒聊] 石內卜這個表情",
+            "ocr_text": "岩罗Crv bilibili 沈内普 Shanepp.",
+            "tags": ["搞笑", "反應圖"],
+        })
+        self.assertTrue(bili.meme_signal)
+        self.assertTrue(bili.low_meme_format)
+        tweet = classify({
+            "title": "[閒聊] 推特又被網暴了",
+            "ocr_text": "翻譯自西班牙文",
+            "tags": ["反應圖"],
+        })
+        self.assertTrue(tweet.low_meme_format)
+        doc = classify({
+            "title": "[閒聊] 今天",
+            "ocr_text": "身體障害者手帳",
+            "tags": ["反應圖", "搞笑"],
+        })
+        self.assertTrue(doc.low_meme_format)
+
+    def test_reaction_tag_with_ocr_punchline_is_strong(self):
+        res = classify({
+            "title": "[閒聊] 今天",
+            "ocr_text": "把錢還我，老夫不玩了",
+            "tags": ["反應圖", "憤怒"],
+        })
+        self.assertTrue(res.strong_meme_signal)
+        self.assertFalse(res.low_meme_format)
 
     def test_hashtags_controlled_and_no_risk_labels(self):
         tags = hashtags({
@@ -85,6 +170,7 @@ class TaxonomyTests(unittest.TestCase):
         }, max_tags=5)
         self.assertEqual(tags[0], "台灣迷因")
         self.assertLessEqual(len(tags), 5)
+        self.assertEqual(len(tags), len(set(tags)))
         self.assertNotIn("18+", tags)
         self.assertNotIn("少女", tags)
 

@@ -160,12 +160,15 @@ class PlatformError(Exception):
     """Structured error from a platform client."""
 
     def __init__(self, message: str, *, status: int | None = None, retryable: bool = False,
-                 ambiguous: bool = False, code: str | None = None):
+                 ambiguous: bool = False, code: str | None = None,
+                 reset_container: bool = False, container_status: str | None = None):
         super().__init__(message)
         self.status = status
         self.retryable = retryable
         self.ambiguous = ambiguous
         self.code = code
+        self.reset_container = reset_container
+        self.container_status = container_status
 
     def to_dict(self) -> dict:
         return {
@@ -174,6 +177,8 @@ class PlatformError(Exception):
             "retryable": self.retryable,
             "ambiguous": self.ambiguous,
             "code": self.code,
+            "reset_container": self.reset_container,
+            "container_status": self.container_status,
         }
 
 

@@ -18,6 +18,9 @@ _UPDATABLE = {
     "remote_container_id", "remote_post_id", "last_error", "posted_at",
     "updated_at", "run_date", "labels_json", "missing_fields_json", "meta_json",
 }
+_BACKLOG_STATUSES = (
+    "pending_review", "approved", "publishing", "retry_wait", "verify_required",
+)
 
 
 def _iso(value) -> str | None:
@@ -51,9 +54,10 @@ class QueueStore:
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path)
+        self.conn = sqlite3.connect(self.path, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 10000")
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
         self.migrate()
@@ -271,6 +275,79 @@ class QueueStore:
                     continue
             due.append(post)
         return due
+
+    def recover_stale_publishing(self, now: datetime, stale_seconds: int) -> list[str]:
+        """Move publishing rows older than stale_seconds to verify_required.
+
+        A crash or disconnected process after claim_for_publish leaves a row in
+        `publishing`; the remote side may or may not have accepted the post, so
+        it must never be auto-republished. It becomes `verify_required` for a
+        human to check the platform.
+        """
+        from datetime import timedelta, timezone
+        current = now
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        cutoff = (current.astimezone(timezone.utc)
+                  - timedelta(seconds=int(stale_seconds)))
+        rows = self.conn.execute(
+            "SELECT id, updated_at FROM social_posts WHERE status = 'publishing'"
+        ).fetchall()
+        recovered: list[str] = []
+        with self.conn:
+            for row in rows:
+                updated = _dt(row["updated_at"])
+                if updated is None:
+                    continue
+                if updated.tzinfo is None:
+                    updated = updated.replace(tzinfo=timezone.utc)
+                if updated < cutoff:
+                    self.conn.execute(
+                        """
+                        UPDATE social_posts
+                           SET status = 'verify_required',
+                               next_attempt_at = NULL,
+                               last_error = ?,
+                               updated_at = ?
+                         WHERE id = ? AND status = 'publishing'
+                        """,
+                        (
+                            "stale_publishing_recovered: worker crashed or lost connection; "
+                            "check the platform before any manual retry",
+                            _iso(now),
+                            row["id"],
+                        ),
+                    )
+                    recovered.append(row["id"])
+        return recovered
+
+    def posted_count_on(self, platform: str, day: date, tz=None) -> int:
+        """Count successfully posted rows whose posted_at local date == day."""
+        rows = self.conn.execute(
+            "SELECT posted_at FROM social_posts WHERE platform = ? AND status = 'posted' "
+            "AND posted_at IS NOT NULL",
+            (platform,),
+        ).fetchall()
+        count = 0
+        for row in rows:
+            posted = _dt(row["posted_at"])
+            if posted is None:
+                continue
+            if posted.tzinfo is not None and tz is not None:
+                posted = posted.astimezone(tz)
+            if posted.date() == day:
+                count += 1
+        return count
+
+    def has_backlog(self, platform: str, before_date: date | str) -> bool:
+        """True when older unfinished posts exist for this platform."""
+        placeholders = ",".join("?" for _ in _BACKLOG_STATUSES)
+        row = self.conn.execute(
+            f"SELECT 1 FROM social_posts WHERE platform = ? AND run_date < ? "
+            f"AND status IN ({placeholders}) LIMIT 1",
+            (platform, _iso(before_date), *_BACKLOG_STATUSES),
+        ).fetchone()
+        return row is not None
 
     def list_runs(self, limit: int = 10) -> list[dict]:
         rows = self.conn.execute(

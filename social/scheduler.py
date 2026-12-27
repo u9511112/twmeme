@@ -7,11 +7,23 @@ from datetime import datetime, timedelta
 
 from .captions import build_caption
 from .config import Settings, local_now
-from .models import SocialPost
+from .models import PlatformError, PlatformRequest, SocialPost
 from .publisher import Publisher, approve_post
 from .selector import select_for_day
 from .summary import post_brief
 from .taxonomy import classify
+
+
+def PlatformRequestFor(candidate, platform: str) -> PlatformRequest:
+    """Minimal request used for read-only media preflight during selection."""
+    return PlatformRequest(
+        platform=platform,
+        image_url=(candidate.cached_url or "").strip(),
+        caption="",
+        target_url="",
+        meme_id=candidate.id,
+        idempotency_key=f"{platform}:{candidate.id}",
+    )
 
 
 def scheduled_for(settings: Settings, run_date) -> datetime:
@@ -63,13 +75,19 @@ def _make_post(candidate, result, platform: str, run_date, settings: Settings,
 async def run_due(store, settings: Settings, source, *, now: datetime | None = None,
                   dry_run: bool = True, force: bool = False,
                   auto_approve: bool = False, platforms: tuple[str, ...] | None = None,
-                  publisher: Publisher | None = None, skip_select: bool = False) -> dict:
+                  publisher: Publisher | None = None, skip_select: bool = False,
+                  verify_media: bool = False, media_transport=None) -> dict:
     """One scheduler tick.
 
     Default behavior is safe: select candidates into `pending_review` (never
     auto-posts), then preview approved due rows in dry-run mode. Publication
     requires approved rows; `auto_approve=True` is an explicit opt-in for an
     unattended schedule.
+
+    Cross-day backlog: a platform with an unfinished post from an earlier local
+    date gets no new selection until that post is resolved (approved and
+    published, rejected, or failed). This keeps at most one post per platform
+    per day even when a worker was offline for days.
     """
     platforms = tuple(platforms or settings.platforms)
     due_now, current, target = is_due(settings, now)
@@ -97,9 +115,28 @@ async def run_due(store, settings: Settings, source, *, now: datetime | None = N
     if skip_select:
         report["notes"].append("selection skipped by request")
     else:
-        needs_selection = any(store.active_slot(p, run_date) is None for p in platforms)
+        active_skipped = [p for p in platforms if store.active_slot(p, run_date) is not None]
+        backlog_skipped = [
+            p for p in platforms
+            if p not in active_skipped and store.has_backlog(p, run_date)
+        ]
+        needs_selection = [
+            p for p in platforms
+            if p not in active_skipped and p not in backlog_skipped
+        ]
+        if active_skipped and not needs_selection and not backlog_skipped:
+            report["notes"].append(
+                "every requested platform already has a slot for run_date; selection skipped"
+            )
+        for p in active_skipped:
+            report["notes"].append(f"{p}: daily slot already used for {run_date}; selection skipped")
+        for p in backlog_skipped:
+            report["notes"].append(
+                f"{p}: cross-day backlog exists (older unfinished post); selection skipped"
+            )
         if not needs_selection:
-            report["notes"].append("every requested platform already has a slot for run_date; selection skipped")
+            if not active_skipped and not backlog_skipped:
+                report["notes"].append("no platforms need selection")
         else:
             try:
                 fetched = await source.fetch_candidates(settings.recent_days)
@@ -114,8 +151,39 @@ async def run_due(store, settings: Settings, source, *, now: datetime | None = N
                     "rows_scanned_all_image_cached": fetched.rows_scanned_all_image_cached,
                     "notes": fetched.notes,
                 }
+                validator = None
+                if verify_media:
+                    from .platforms import build_client
+                    from .platforms.base import verify_media_url
+
+                    clients = {}
+                    for platform in needs_selection:
+                        clients[platform] = (
+                            publisher._client(platform) if publisher is not None else
+                            build_client(platform, env=None, transport=media_transport,
+                                         settings=settings)
+                        )
+                    if media_transport is not None:
+                        for platform in needs_selection:
+                            clients[platform] = build_client(
+                                platform, env={}, transport=media_transport, settings=settings,
+                            )
+
+                    def validator(platform, candidate):
+                        client = clients.get(platform)
+                        if client is None:
+                            return verify_media_url(
+                                platform, (candidate.cached_url or "").strip(),
+                                settings, media_transport,
+                            )
+                        try:
+                            info = client.preflight_media(PlatformRequestFor(candidate, platform))
+                            return {"ok": True, **info}
+                        except PlatformError as exc:
+                            return {"ok": False, "error": str(exc), "code": exc.code}
                 selection_results = select_for_day(
-                    fetched.candidates, platforms, now=current, store=store, settings=settings,
+                    fetched.candidates, tuple(needs_selection), now=current, store=store,
+                    settings=settings, media_validator=validator,
                 )
                 for res in selection_results:
                     item = res.to_dict()
@@ -149,7 +217,9 @@ async def run_due(store, settings: Settings, source, *, now: datetime | None = N
                     report["selection"].append(item)
 
     pub = publisher or Publisher(store, settings)
-    report["publish"] = pub.publish_due(platforms, current, dry_run=dry_run)
+    report["publish"] = pub.publish_due(
+        platforms, current, dry_run=dry_run, verify_media=verify_media,
+    )
     for platform in platforms:
         summary = report["publish"].get(platform, {})
         store.record_run(

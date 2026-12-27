@@ -159,6 +159,99 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(len(runs), 3)
         self.assertTrue(all(r["dry_run"] == 1 for r in runs))
 
+    def test_cross_day_backlog_skips_selection_and_fetch(self):
+        self.store.add_post(SocialPost(
+            id="old", platform="threads", meme_id="m_old", meme_phash="ph_old",
+            run_date=datetime(2026, 12, 25).date(), status="pending_review",
+            caption="c", image_url="https://pub.test/old.jpg",
+            target_url="https://tw-meme.com/meme/m_old", idempotency_key="threads:m_old",
+        ))
+        source = FakeSource([cand("m1")])
+        report = asyncio.run(run_due(
+            self.store, self.settings, source, now=datetime(2026, 12, 26, 20, 0, tzinfo=TPE),
+            force=True, dry_run=True, platforms=("threads",),
+        ))
+        self.assertEqual(source.calls, [])
+        self.assertTrue(any("cross-day backlog" in n for n in report["notes"]))
+        self.assertEqual(len(self.store.list_posts()), 1)
+        # Facebook has no backlog and still selects.
+        source2 = FakeSource([cand("m2")])
+        report2 = asyncio.run(run_due(
+            self.store, self.settings, source2, now=datetime(2026, 12, 26, 20, 0, tzinfo=TPE),
+            force=True, dry_run=True, platforms=("threads", "facebook"),
+        ))
+        self.assertEqual(len(source2.calls), 1)
+        self.assertEqual(report2["selected"][0]["platform"], "facebook")
+
+    def test_backlog_clears_after_rejection(self):
+        self.store.add_post(SocialPost(
+            id="old", platform="threads", meme_id="m_old", meme_phash="ph_old",
+            run_date=datetime(2026, 12, 25).date(), status="pending_review",
+            caption="c", image_url="https://pub.test/old.jpg",
+            target_url="https://tw-meme.com/meme/m_old", idempotency_key="threads:m_old",
+        ))
+        self.store.update_post("old", status="rejected")
+        source = FakeSource([cand("m1")])
+        report = asyncio.run(run_due(
+            self.store, self.settings, source, now=datetime(2026, 12, 26, 20, 0, tzinfo=TPE),
+            force=True, dry_run=True, platforms=("threads",),
+        ))
+        self.assertEqual(len(source.calls), 1)
+        self.assertEqual(len(report["selected"]), 1)
+
+    def test_run_due_verify_media_records_validator_result(self):
+        from social.platforms.base import make_test_media
+
+        class MediaTransport:
+            def __init__(self):
+                self.urls = []
+
+            def get_bytes(self, url, timeout, max_bytes=16 * 1024 * 1024):
+                self.urls.append(url)
+                body = make_test_media(800, 600, "jpeg")
+                return {"status": 200, "content_type": "image/jpeg",
+                        "content_length": str(len(body)), "bytes": body, "truncated": False}
+
+        media = MediaTransport()
+        source = FakeSource([cand("m1"), cand("m2"), cand("m3")])
+        report = asyncio.run(run_due(
+            self.store, self.settings, source, now=datetime(2026, 12, 26, 20, 0, tzinfo=TPE),
+            force=True, dry_run=True, verify_media=True, media_transport=media,
+        ))
+        self.assertEqual(len(report["selected"]), 3)
+        self.assertEqual(len(media.urls), 3)
+        for item in report["selection"]:
+            self.assertTrue(item["media_verification"]["ok"])
+            self.assertEqual(item["media_verification"]["format"], "jpeg")
+
+    def test_run_due_verify_media_falls_back_when_first_image_bad(self):
+        from social.platforms.base import make_test_media
+
+        class MediaTransport:
+            def __init__(self):
+                self.attempts = 0
+
+            def get_bytes(self, url, timeout, max_bytes=16 * 1024 * 1024):
+                self.attempts += 1
+                if "/m1.jpg" in url:
+                    return {"status": 200, "content_type": "text/html",
+                            "content_length": "5", "bytes": b"<html", "truncated": False}
+                body = make_test_media(800, 600, "jpeg")
+                return {"status": 200, "content_type": "image/jpeg",
+                        "content_length": str(len(body)), "bytes": body, "truncated": False}
+
+        media = MediaTransport()
+        source = FakeSource([cand("m1", like_count=100), cand("m2", like_count=10)])
+        report = asyncio.run(run_due(
+            self.store, self.settings, source, now=datetime(2026, 12, 26, 20, 0, tzinfo=TPE),
+            force=True, dry_run=True, platforms=("threads",), verify_media=True,
+            media_transport=media,
+        ))
+        chosen = report["selection"][0]
+        self.assertEqual(chosen["chosen_meme_id"], "m2")
+        self.assertEqual(chosen["media_verification"]["rejected_before"][0]["meme_id"], "m1")
+        self.assertGreaterEqual(chosen["excluded"].get("media_verification_failed", 0), 1)
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
@@ -307,6 +400,82 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self.assertIn("mutually exclusive", err)
+
+    def test_auth_plan_lists_permissions_and_never_leaks_secrets(self):
+        env = {
+            "THREADS_USER_ID": "uid-secret-id",
+            "THREADS_ACCESS_TOKEN": "token-secret-value-threads",
+            "SOCIAL_LIVE_PUBLISH_ACK": "YES_POST_TO_SOCIAL",
+        }
+        code, out, err = self._run(["auth-plan", "--db", self.db, "--json"], env=env)
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(
+            data["platforms"]["threads"]["required_scopes"],
+            ["threads_basic", "threads_content_publish"],
+        )
+        self.assertEqual(
+            data["platforms"]["instagram"]["required_scopes"],
+            ["instagram_basic", "instagram_content_publish"],
+        )
+        self.assertIn("pages_manage_posts", data["platforms"]["facebook"]["required_scopes"])
+        self.assertEqual(
+            data["platforms"]["threads"]["env"],
+            ["THREADS_USER_ID", "THREADS_ACCESS_TOKEN"],
+        )
+        self.assertTrue(data["credentials"]["platforms"]["threads"]["complete"])
+        self.assertFalse(data["credentials"]["platforms"]["facebook"]["complete"])
+        self.assertTrue(data["credentials"]["live_ack_present"])
+        self.assertNotIn("token-secret-value-threads", out)
+        self.assertNotIn("uid-secret-id", out)
+
+    def test_check_auth_skips_missing_credentials_without_network(self):
+        code, out, err = self._run(["check-auth", "--db", self.db, "--json"], env={})
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["mode"], "read-only")
+        self.assertEqual(data["checked_count"], 0)
+        for platform in ("threads", "instagram", "facebook"):
+            self.assertEqual(
+                data["platforms"][platform]["status"], "skipped_missing_credentials",
+            )
+
+    def test_publish_live_enables_live_mode(self):
+        self.store.add_post(SocialPost(
+            id="p1", platform="threads", meme_id="m1", meme_phash="ph_m1",
+            run_date=datetime(2026, 12, 26).date(), status="approved",
+            caption="c", image_url="https://pub.test/m1.jpg",
+            target_url="https://tw-meme.com/meme/m1", idempotency_key="threads:m1",
+        ))
+        self.store.close()
+        env = {"SOCIAL_LIVE_PUBLISH_ACK": "YES_POST_TO_SOCIAL"}
+        code, out, err = self._run(
+            ["publish", "--db", self.db, "--live", "--ack-live",
+             "--now", "2026-12-26T20:00:00+08:00", "--json"],
+            env=env,
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["mode"], "live")
+        # No platform credentials in env: publish must be blocked without
+        # claiming the row or issuing any network call.
+        result = data["results"]["threads"]
+        self.assertEqual(result["blocked_missing_credentials"], 1)
+        self.assertEqual(result["posted"], 0)
+        self.assertNotIn("token", out.lower().replace("access_token", ""))
+        self.store = QueueStore(self.db)
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "approved")
+        self.assertEqual(post.attempts, 0)
+
+    def test_simulation_scenarios_all_pass(self):
+        from social.simulate import run_simulation
+
+        report = run_simulation()
+        self.assertTrue(report["ok"], [s["name"] for s in report["scenarios"] if not s["ok"]])
+        self.assertEqual(report["total"], 10)
+        self.assertEqual(report["passed"], 10)
+        self.assertFalse(report["production_queue_touched"])
 
 
 if __name__ == "__main__":

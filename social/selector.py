@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from .config import ALLOWED_EXTENSIONS, Settings
 from .models import Candidate
-from .taxonomy import NON_MEME_TITLE_RE, classify
+from .taxonomy import NON_MEME_TITLE_RE, STRONG_MEME_SIGNAL_TAGS, classify
 
 RECENCY_HALF_LIFE_DAYS = 14.0
 WEIGHTS = {
@@ -34,6 +34,7 @@ class SelectionResult:
     reason: str = ""
     excluded: dict[str, int] = field(default_factory=dict)
     eligible_total: int = 0
+    media_verification: dict | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -48,6 +49,7 @@ class SelectionResult:
             "reason": self.reason,
             "excluded": self.excluded,
             "eligible_total": self.eligible_total,
+            "media_verification": self.media_verification,
         }
 
 
@@ -101,7 +103,10 @@ def _content_filters(candidate: Candidate, platform: str, settings: Settings,
     if tax.risk:
         excluded["risk_filtered"] += 1
         return False, None
-    if settings.require_meme_signal and not tax.meme_signal:
+    if settings.exclude_low_meme_format and tax.low_meme_format:
+        excluded["low_meme_format"] += 1
+        return False, None
+    if settings.require_meme_signal and not tax.strong_meme_signal:
         excluded["no_meme_signal"] += 1
         return False, None
     return True, tax
@@ -177,7 +182,7 @@ def rank_candidates(candidates: list[Candidate], platform: str, *, now: datetime
             + (0.3 if (c.description or "").strip() else 0.0)
             + (0.3 if len(c.tags) >= 3 else 0.0)
         )
-        meme_component = 1.0 if tax.meme_signal else 0.0
+        meme_component = 1.0 if tax.strong_meme_signal else 0.0
         penalty = LOW_MEME_FORMAT_PENALTY if tax.low_meme_format else 0.0
         score = (
             WEIGHTS["engagement"] * eng_pct
@@ -204,10 +209,10 @@ def rank_candidates(candidates: list[Candidate], platform: str, *, now: datetime
             },
             "age_days": round(age, 2),
             "recency_score": round(recency, 4),
-            "meme_signal": bool(tax.meme_signal),
-            "meme_signal_tags": sorted(set(c.tags) & set(
-                {"反應圖", "迷因", "梗圖", "搞笑", "自嘲", "吐槽", "顏藝", "幽默", "惡搞"}
-            )),
+            "meme_signal": bool(tax.strong_meme_signal),
+            "strong_meme_signal": bool(tax.strong_meme_signal),
+            "low_meme_format": bool(tax.low_meme_format),
+            "meme_signal_tags": sorted(set(c.tags) & STRONG_MEME_SIGNAL_TAGS),
             "low_meme_format_penalty": penalty,
             "content_richness": round(content, 3),
             "notes": notes,
@@ -243,7 +248,8 @@ def rank_candidates(candidates: list[Candidate], platform: str, *, now: datetime
 
 
 def select_for_day(candidates: list[Candidate], platforms: tuple[str, ...], *,
-                   now: datetime, store, settings: Settings) -> list[SelectionResult]:
+                   now: datetime, store, settings: Settings,
+                   media_validator=None, max_verify_tries: int = 8) -> list[SelectionResult]:
     """Pick at most one meme per platform for the local run_date.
 
     Enforces dedup:
@@ -251,6 +257,9 @@ def select_for_day(candidates: list[Candidate], platforms: tuple[str, ...], *,
       - never reuse a pHash already queued/posted for that platform
       - optionally pick distinct memes across platforms on the same day
       - skip a platform whose active slot for run_date already exists
+      - if media_validator is supplied (e.g. --verify-media), verify the
+        chosen image (HEAD/GET + dimensions) and fall back to the next
+        candidate when the image is unusable for that platform.
     """
     run_date = now.date()
     results: list[SelectionResult] = []
@@ -264,17 +273,54 @@ def select_for_day(candidates: list[Candidate], platforms: tuple[str, ...], *,
                 reason=f"daily slot already used: status={slot.status} meme_id={slot.meme_id}",
             ))
             continue
-        res = rank_candidates(
-            candidates, platform, now=now, recent_days=settings.recent_days,
-            settings=settings,
-            known_meme_ids=store.known_meme_ids(platform),
-            known_phash=store.known_phash(platform),
-            exclude_meme_ids=exclude_ids if settings.distinct_across_platforms else set(),
-            exclude_phash=exclude_phashes if settings.distinct_across_platforms else set(),
-        )
-        results.append(res)
-        if res.chosen is not None and settings.distinct_across_platforms:
-            exclude_ids.add(res.chosen.id)
+        verified_failed_ids: set[str] = set()
+        verified_failed_phashes: set[str] = set()
+        verification_notes: list[dict] = []
+        final: SelectionResult | None = None
+        for _ in range(max(1, max_verify_tries)):
+            res = rank_candidates(
+                candidates, platform, now=now, recent_days=settings.recent_days,
+                settings=settings,
+                known_meme_ids=store.known_meme_ids(platform),
+                known_phash=store.known_phash(platform),
+                exclude_meme_ids=(
+                    (exclude_ids if settings.distinct_across_platforms else set())
+                    | verified_failed_ids
+                ),
+                exclude_phash=(
+                    (exclude_phashes if settings.distinct_across_platforms else set())
+                    | verified_failed_phashes
+                ),
+            )
+            if res.chosen is None or media_validator is None:
+                final = res
+                break
+            verdict = media_validator(platform, res.chosen)
+            if verdict.get("ok"):
+                res.media_verification = verdict
+                if verification_notes:
+                    res.excluded = dict(res.excluded)
+                    res.excluded["media_verification_failed_before_choice"] = len(verification_notes)
+                final = res
+                break
+            verified_failed_ids.add(res.chosen.id)
             if res.chosen.phash:
-                exclude_phashes.add(res.chosen.phash)
+                verified_failed_phashes.add(res.chosen.phash)
+            verification_notes.append({
+                "meme_id": res.chosen.id,
+                "platform": platform,
+                "error": verdict.get("error"),
+                "reason": verdict.get("reason"),
+            })
+        assert final is not None
+        if verification_notes:
+            final.excluded = dict(final.excluded)
+            final.excluded["media_verification_failed"] = len(verification_notes)
+            final.media_verification = dict(final.media_verification or {})
+            final.media_verification["rejected_before"] = verification_notes
+        results.append(final)
+        if final.chosen is not None and settings.distinct_across_platforms:
+            exclude_ids.add(final.chosen.id)
+            if final.chosen.phash:
+                exclude_phashes.add(final.chosen.phash)
     return results

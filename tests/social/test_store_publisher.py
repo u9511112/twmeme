@@ -1,13 +1,26 @@
+import json
+import tempfile
+import threading
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+from social.authcheck import check_accounts_readonly
 from social.config import Settings
 from social.models import (
     PlatformError,
+    PlatformRequest,
     SocialPost,
 )
 from social.platforms import build_client
-from social.platforms.base import HttpTransportError, NetworkTransportError
+from social.platforms.base import (
+    HttpTransportError,
+    NetworkTransportError,
+    image_dimensions,
+    make_test_media,
+    sniff_image_type,
+)
 from social.publisher import Publisher, approve_post, reject_post
 from social.store import QueueStore
 
@@ -21,20 +34,52 @@ FULL_ENV = {
 
 
 class FakeTransport:
-    """Scriptable transport: records calls; scripts HEAD and POST results."""
+    """Scriptable transport: records calls; scripts media GET, status GET, POST."""
 
-    def __init__(self, *, head_result=None, post_script=None):
+    def __init__(self, *, bytes_result=None, status_script=None, post_script=None):
         self.calls = []
-        self.head_calls = []
-        self.head_result = head_result or {
-            "status": 200, "content_type": "image/jpeg", "content_length": "12345",
-        }
+        self.get_bytes_calls = []
+        self.get_json_calls = []
+        self.status_script = list(status_script or [])
         self.post_script = list(post_script or [])
+        self.bytes_result = bytes_result
         self.post_calls = 0
 
+    def _media(self, url):
+        fmt = "png" if url.lower().split("?")[0].endswith(".png") else "jpeg"
+        body = make_test_media(800, 600, fmt)
+        return {
+            "status": 200,
+            "content_type": "image/png" if fmt == "png" else "image/jpeg",
+            "content_length": str(len(body)),
+            "bytes": body,
+            "truncated": False,
+        }
+
+    def get_bytes(self, url, timeout, max_bytes=16 * 1024 * 1024):
+        self.get_bytes_calls.append({"url": url, "timeout": timeout, "max_bytes": max_bytes})
+        if isinstance(self.bytes_result, Exception):
+            raise self.bytes_result
+        if self.bytes_result is not None:
+            return self.bytes_result
+        return self._media(url)
+
+    def get_json(self, url, timeout):
+        self.get_json_calls.append({"url": url, "timeout": timeout})
+        step = self.status_script.pop(0) if self.status_script else None
+        if isinstance(step, Exception):
+            raise step
+        if step is not None:
+            return step
+        decoded = urllib.parse.unquote(url)
+        if "status_code" in decoded:
+            return {"status_code": "FINISHED", "status": "Finished"}
+        if "/thc-" in decoded or "error_message" in decoded:
+            return {"status": "FINISHED"}
+        return {}
+
     def head(self, url, timeout):
-        self.head_calls.append({"url": url, "timeout": timeout})
-        return self.head_result
+        return {"status": 200, "content_type": "image/jpeg", "content_length": "1234"}
 
     def post_form(self, url, data, timeout):
         self.calls.append({"url": url, "data": dict(data), "timeout": timeout})
@@ -103,6 +148,76 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.due_for_publish(NOW), [])
         self.assertEqual(len(self.store.due_for_publish(NOW + timedelta(seconds=60))), 1)
 
+    def test_recover_stale_publishing(self):
+        self.store.add_post(make_post(
+            "stale", status="publishing",
+            updated_at=NOW - timedelta(hours=2),
+        ))
+        self.store.add_post(make_post(
+            "fresh", platform="facebook", meme_id="m2", status="publishing",
+            updated_at=NOW - timedelta(seconds=30),
+        ))
+        recovered = self.store.recover_stale_publishing(NOW, 900)
+        self.assertEqual(recovered, ["stale"])
+        self.assertEqual(self.store.get_post("stale").status, "verify_required")
+        self.assertIn("stale_publishing_recovered", self.store.get_post("stale").last_error)
+        self.assertEqual(self.store.get_post("fresh").status, "publishing")
+
+    def test_recover_stale_publishing_ignores_other_statuses(self):
+        self.store.add_post(make_post("approved1", status="approved",
+                                      updated_at=NOW - timedelta(hours=5)))
+        self.assertEqual(self.store.recover_stale_publishing(NOW, 1), [])
+        self.assertEqual(self.store.get_post("approved1").status, "approved")
+
+    def test_posted_count_on_local_date(self):
+        # 2026-12-26 23:30 UTC == 2026-12-27 07:30 Taipei.
+        posted_at = datetime(2026, 12, 26, 23, 30, tzinfo=timezone.utc)
+        self.store.add_post(make_post("p1", status="posted", posted_at=posted_at))
+        self.assertEqual(self.store.posted_count_on("threads", NOW.date(), TPE), 0)
+        self.assertEqual(
+            self.store.posted_count_on("threads", datetime(2026, 12, 27).date(), TPE), 1,
+        )
+        self.assertEqual(self.store.posted_count_on("facebook", NOW.date(), TPE), 0)
+
+    def test_has_backlog(self):
+        self.store.add_post(make_post(
+            "old_pending", status="pending_review",
+            run_date=NOW.date() - timedelta(days=1),
+        ))
+        self.assertTrue(self.store.has_backlog("threads", NOW.date()))
+        self.assertFalse(self.store.has_backlog("facebook", NOW.date()))
+        self.assertFalse(self.store.has_backlog("threads", NOW.date() - timedelta(days=1)))
+        self.store.update_post("old_pending", status="rejected")
+        self.assertFalse(self.store.has_backlog("threads", NOW.date()))
+
+    def test_concurrent_claim_single_winner(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db = str(Path(tmp) / "race.db")
+            main = QueueStore(db)
+            main.add_post(make_post("race", status="approved"))
+            barrier = threading.Barrier(2)
+            outcomes = []
+            lock = threading.Lock()
+
+            def worker():
+                conn = QueueStore(db)
+                try:
+                    barrier.wait(timeout=5)
+                    ok = conn.claim_for_publish("race", NOW)
+                    with lock:
+                        outcomes.append(ok)
+                finally:
+                    conn.close()
+
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual(sorted(outcomes), [False, True])
+            self.assertEqual(main.get_post("race").status, "publishing")
+            main.close()
+
 
 class PublisherTests(unittest.TestCase):
     def setUp(self):
@@ -112,9 +227,12 @@ class PublisherTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
 
-    def _publisher(self, env=None, transport=None):
-        return Publisher(self.store, self.settings, env=env if env is not None else {},
-                         transport=transport or FakeTransport())
+    def _publisher(self, env=None, transport=None, settings=None):
+        return Publisher(
+            self.store, settings or self.settings,
+            env=env if env is not None else {},
+            transport=transport or FakeTransport(),
+        )
 
     def test_missing_credentials_do_not_claim_or_burn_attempts(self):
         self.store.add_post(make_post("p1", status="approved", attempts=0))
@@ -126,7 +244,8 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(post.status, "approved")
         self.assertEqual(post.attempts, 0)
         self.assertEqual(transport.calls, [])
-        self.assertEqual(transport.head_calls, [])
+        self.assertEqual(transport.get_bytes_calls, [])
+        self.assertEqual(transport.get_json_calls, [])
         self.assertIn("THREADS_USER_ID", r["items"][0]["missing_credentials"])
 
     def test_dry_run_previews_payload_without_network_or_state_change(self):
@@ -138,8 +257,42 @@ class PublisherTests(unittest.TestCase):
         payload = r["items"][0]["payload"]
         self.assertEqual(payload["calls"][0]["form"]["media_type"], "IMAGE")
         self.assertIn("redacted", payload["calls"][0]["form"]["access_token"])
+        self.assertEqual(payload["status_checks"][0]["query"]["fields"], "status,error_message")
         self.assertEqual(transport.calls, [])
-        self.assertEqual(transport.head_calls, [])
+        self.assertEqual(transport.get_bytes_calls, [])
+        self.assertEqual(transport.get_json_calls, [])
+        self.assertEqual(self.store.get_post("p1").status, "approved")
+
+    def test_dry_run_verify_media_ok(self):
+        self.store.add_post(make_post("p1", status="approved"))
+        transport = FakeTransport()
+        report = self._publisher(env={}, transport=transport).publish_due(
+            ("threads",), NOW, dry_run=True, verify_media=True,
+        )
+        r = report["threads"]
+        item = r["items"][0]
+        self.assertEqual(r["dry_run_preview"], 1)
+        self.assertEqual(r["verify_failed"], 0)
+        self.assertTrue(item["media_verification"]["ok"])
+        self.assertEqual(item["media_verification"]["format"], "jpeg")
+        self.assertEqual(len(transport.get_bytes_calls), 1)
+        self.assertEqual(transport.calls, [])
+
+    def test_dry_run_verify_media_failure_marks_verify_failed(self):
+        self.store.add_post(make_post("p1", status="approved"))
+        transport = FakeTransport(bytes_result={
+            "status": 200, "content_type": "text/html", "content_length": "100",
+            "bytes": b"<html>not an image</html>", "truncated": False,
+        })
+        report = self._publisher(env={}, transport=transport).publish_due(
+            ("threads",), NOW, dry_run=True, verify_media=True,
+        )
+        r = report["threads"]
+        self.assertEqual(r["dry_run_preview"], 0)
+        self.assertEqual(r["verify_failed"], 1)
+        item = r["items"][0]
+        self.assertEqual(item["status"], "media_verification_failed")
+        self.assertFalse(item["media_verification"]["ok"])
         self.assertEqual(self.store.get_post("p1").status, "approved")
 
     def test_retry_503_then_success(self):
@@ -157,6 +310,8 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(post.attempts, 1)
         self.assertEqual(post.next_attempt_at, NOW + timedelta(seconds=60))
         self.assertEqual(len(self.store.attempts_for("p1")), 1)
+        # 503 happened during container creation, so no container exists yet.
+        self.assertIsNone(post.remote_container_id)
         # Not due yet.
         r_early = pub.publish_due(("threads",), NOW + timedelta(seconds=30), dry_run=False)["threads"]
         self.assertEqual(r_early["due"], 0)
@@ -171,6 +326,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(post.remote_post_id, "remote-post-1")
         self.assertEqual(post.remote_container_id, "container-1")
         self.assertEqual(post.posted_at, later)
+        self.assertEqual(len(transport.get_json_calls), 1)
         attempts = self.store.attempts_for("p1")
         self.assertEqual([a["status"] for a in attempts], ["retry_wait", "posted"])
         self.assertEqual(attempts[0]["http_status"], 503)
@@ -225,6 +381,8 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(transport.calls[0]["url"].endswith("/threads_publish"))
         self.assertEqual(transport.calls[0]["data"]["creation_id"], "container-existing")
         self.assertEqual(self.store.get_post("p1").remote_post_id, "remote-post-2")
+        self.assertEqual(len(transport.get_json_calls), 1)
+        self.assertIn("fields=status%2Cerror_message", transport.get_json_calls[0]["url"])
 
     def test_repeated_run_does_not_repost_posted(self):
         self.store.add_post(make_post("p1", status="approved"))
@@ -235,14 +393,212 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(r2["due"], 0)
         self.assertEqual(transport.post_calls, 2)
 
+    def test_container_in_progress_then_retry_reuses_container(self):
+        self.store.add_post(make_post("p1", status="approved"))
+        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=3)
+        transport = FakeTransport(
+            status_script=[
+                {"status": "IN_PROGRESS"}, {"status": "IN_PROGRESS"}, {"status": "IN_PROGRESS"},
+                {"status": "FINISHED"},
+            ],
+            post_script=[{"id": "c-inprog"}, {"id": "remote-1"}],
+        )
+        pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
+        r1 = pub.publish_due(("threads",), NOW, dry_run=False)["threads"]
+        self.assertEqual(r1["retry_scheduled"], 1)
+        self.assertEqual(len(transport.get_json_calls), 3)
+        self.assertEqual(len(transport.calls), 1)  # only create; no publish yet
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "retry_wait")
+        self.assertEqual(post.remote_container_id, "c-inprog")
+        self.assertEqual(post.attempts, 1)
+        # Retry after delay: reuses container, FINISHED, publishes once.
+        r2 = pub.publish_due(("threads",), NOW + timedelta(seconds=61), dry_run=False)["threads"]
+        self.assertEqual(r2["posted"], 1)
+        self.assertEqual(len(transport.calls), 2)  # create + publish only (one create)
+        self.assertEqual(transport.calls[0]["url"].rsplit("/", 1)[-1], "threads")
+        self.assertEqual(transport.calls[1]["url"].rsplit("/", 1)[-1], "threads_publish")
+        self.assertEqual(transport.calls[1]["data"]["creation_id"], "c-inprog")
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "posted")
+        self.assertEqual(post.remote_post_id, "remote-1")
+        self.assertEqual(post.attempts, 2)
+
+    def test_container_error_resets_container_and_retries(self):
+        self.store.add_post(make_post("p1", status="approved", remote_container_id="bad-container"))
+        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=2)
+        transport = FakeTransport(status_script=[
+            {"status": "ERROR", "error_message": "bad image"},
+            {"status": "FINISHED"},
+        ])
+        transport.post_script = [{"id": "new-container"}, {"id": "remote-2"}]
+        pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
+        r1 = pub.publish_due(("threads",), NOW, dry_run=False)["threads"]
+        self.assertEqual(r1["retry_scheduled"], 1)
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "retry_wait")
+        self.assertIsNone(post.remote_container_id)
+        self.assertIn("container_error", post.last_error)
+        # Next attempt creates a fresh container.
+        r2 = pub.publish_due(("threads",), NOW + timedelta(seconds=61), dry_run=False)["threads"]
+        self.assertEqual(r2["posted"], 1)
+        self.assertEqual(self.store.get_post("p1").remote_container_id, "new-container")
+        self.assertEqual(self.store.get_post("p1").remote_post_id, "remote-2")
+
+    def test_container_expired_resets_container(self):
+        self.store.add_post(make_post("p1", status="approved", remote_container_id="old-container"))
+        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=1)
+        transport = FakeTransport(status_script=[{"status": "EXPIRED"}])
+        pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
+        r = pub.publish_due(("threads",), NOW, dry_run=False)["threads"]
+        self.assertEqual(r["retry_scheduled"], 1)
+        post = self.store.get_post("p1")
+        self.assertIsNone(post.remote_container_id)
+        self.assertIn("container_expired", post.last_error)
+        self.assertEqual(transport.post_calls, 0)
+
+    def test_threads_published_container_uses_official_idempotent_publish(self):
+        self.store.add_post(make_post("p1", status="approved", remote_container_id="c-pub"))
+        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=1)
+        transport = FakeTransport(
+            status_script=[{"status": "PUBLISHED"}],
+            post_script=[{"id": "existing-post-id"}],
+        )
+        pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
+        r = pub.publish_due(("threads",), NOW, dry_run=False)["threads"]
+        self.assertEqual(r["posted"], 1)
+        self.assertEqual(self.store.get_post("p1").remote_post_id, "existing-post-id")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertTrue(transport.calls[0]["url"].endswith("/threads_publish"))
+        self.assertEqual(transport.calls[0]["data"]["creation_id"], "c-pub")
+
+    def test_instagram_published_container_never_republished(self):
+        self.store.add_post(make_post("p1", platform="instagram", status="approved",
+                                      remote_container_id="igc-pub"))
+        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=1)
+        transport = FakeTransport(status_script=[{"status_code": "PUBLISHED"}])
+        pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
+        r = pub.publish_due(("instagram",), NOW, dry_run=False)["instagram"]
+        self.assertEqual(r["verify_required"], 1)
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "verify_required")
+        self.assertIn("container_already_published", post.last_error)
+        self.assertEqual(transport.calls, [])
+        # No automatic retry later.
+        r2 = pub.publish_due(("instagram",), NOW + timedelta(hours=1), dry_run=False)["instagram"]
+        self.assertEqual(r2["due"], 0)
+        self.assertEqual(transport.calls, [])
+
+    def test_instagram_container_in_progress_then_finished(self):
+        self.store.add_post(make_post("p1", platform="instagram", status="approved"))
+        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=3)
+        transport = FakeTransport(
+            status_script=[
+                {"status_code": "IN_PROGRESS"}, {"status_code": "FINISHED"},
+            ],
+            post_script=[{"id": "igc-1"}, {"id": "ig-post-1"}],
+        )
+        pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
+        r = pub.publish_due(("instagram",), NOW, dry_run=False)["instagram"]
+        self.assertEqual(r["posted"], 1)
+        self.assertEqual(len(transport.get_json_calls), 2)
+        self.assertIn("fields=status_code%2Cstatus", transport.get_json_calls[0]["url"])
+        self.assertEqual(self.store.get_post("p1").remote_post_id, "ig-post-1")
+
+    def test_instagram_image_polling_timeout_keeps_container_for_retry(self):
+        self.store.add_post(make_post("p1", platform="instagram", status="approved"))
+        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=2)
+        transport = FakeTransport(
+            status_script=[{"status_code": "IN_PROGRESS"}, {"status_code": "IN_PROGRESS"}],
+            post_script=[{"id": "igc-keep"}],
+        )
+        pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
+        r = pub.publish_due(("instagram",), NOW, dry_run=False)["instagram"]
+        self.assertEqual(r["retry_scheduled"], 1)
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "retry_wait")
+        self.assertEqual(post.remote_container_id, "igc-keep")
+        self.assertEqual(transport.post_calls, 1)  # no media_publish
+
+    def test_facebook_5xx_is_ambiguous_and_requires_verification(self):
+        self.store.add_post(make_post("p1", platform="facebook", status="approved"))
+        transport = FakeTransport(post_script=[HttpTransportError(500, "oops")])
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("facebook",), NOW, dry_run=False,
+        )["facebook"]
+        self.assertEqual(r["verify_required"], 1)
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "verify_required")
+        self.assertIn("photo may exist", post.last_error)
+        r2 = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("facebook",), NOW + timedelta(hours=1), dry_run=False,
+        )["facebook"]
+        self.assertEqual(r2["due"], 0)
+
+    def test_facebook_network_timeout_is_ambiguous(self):
+        self.store.add_post(make_post("p1", platform="facebook", status="approved"))
+        transport = FakeTransport(post_script=[NetworkTransportError("reset", timeout=True)])
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("facebook",), NOW, dry_run=False,
+        )["facebook"]
+        self.assertEqual(r["verify_required"], 1)
+        self.assertIn("network_error", self.store.get_post("p1").last_error)
+
+    def test_daily_cap_defers_second_post(self):
+        self.store.add_post(make_post(
+            "p1", platform="facebook", meme_id="m1", status="approved",
+            run_date=NOW.date() - timedelta(days=1),
+        ))
+        self.store.add_post(make_post(
+            "p2", platform="facebook", meme_id="m2", status="approved",
+            run_date=NOW.date(),
+        ))
+        transport = FakeTransport(post_script=[
+            {"id": "fb-photo-1", "post_id": "page_1"},
+            {"id": "fb-photo-2", "post_id": "page_2"},
+        ])
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("facebook",), NOW, dry_run=False,
+        )["facebook"]
+        self.assertEqual(r["posted"], 1)
+        self.assertEqual(r["deferred_daily_limit"], 1)
+        self.assertEqual(transport.post_calls, 1)
+        statuses = {p.id: p.status for p in self.store.list_posts()}
+        self.assertEqual(statuses["p1"], "posted")
+        self.assertEqual(statuses["p2"], "approved")
+
+    def test_stale_publishing_recovered_before_publish(self):
+        self.store.add_post(make_post(
+            "stale", status="publishing",
+            updated_at=NOW - timedelta(hours=1),
+        ))
+        transport = FakeTransport()
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("threads",), NOW, dry_run=False,
+        )["threads"]
+        self.assertEqual(r["recovered_stale"], 1)
+        self.assertEqual(self.store.get_post("stale").status, "verify_required")
+        self.assertEqual(transport.calls, [])
+
     def test_preflight_bad_content_type_fails_without_posting(self):
         self.store.add_post(make_post("p1", status="approved"))
-        transport = FakeTransport(head_result={"status": 200, "content_type": "text/html", "content_length": "1000"})
+        transport = FakeTransport(bytes_result={
+            "status": 200, "content_type": "text/html", "content_length": "1000",
+            "bytes": b"<html>not image</html>", "truncated": False,
+        })
         r = self._publisher(env=FULL_ENV, transport=transport).publish_due(("threads",), NOW, dry_run=False)["threads"]
         self.assertEqual(r["failed"], 1)
-        self.assertEqual(len(transport.head_calls), 1)
+        self.assertEqual(len(transport.get_bytes_calls), 1)
         self.assertEqual(transport.calls, [])
         self.assertEqual(self.store.get_post("p1").status, "failed")
+
+    def test_preflight_missing_image_fails_without_posting(self):
+        self.store.add_post(make_post("p1", status="approved"))
+        transport = FakeTransport(bytes_result=HttpTransportError(404, "not found"))
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(("threads",), NOW, dry_run=False)["threads"]
+        self.assertEqual(r["failed"], 1)
+        self.assertIn("http_404", self.store.get_post("p1").last_error)
+        self.assertEqual(transport.calls, [])
 
     def test_instagram_and_facebook_clients_end_to_end(self):
         self.store.add_post(make_post("p1", platform="instagram", status="approved"))
@@ -264,6 +620,9 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(urls[2].endswith("/v27.0/page-1/photos"))
         self.assertEqual(transport.calls[2]["data"]["caption"], self.store.get_post("p2").caption)
         self.assertEqual(transport.calls[2]["data"]["published"], "true")
+        # IG status was polled with the official status_code field.
+        self.assertTrue(any("status_code" in unquote(u["url"])
+                            for u in transport.get_json_calls))
 
     def test_png_rejected_for_instagram_before_network(self):
         self.store.add_post(make_post("p1", platform="instagram",
@@ -271,8 +630,26 @@ class PublisherTests(unittest.TestCase):
         transport = FakeTransport()
         r = self._publisher(env=FULL_ENV, transport=transport).publish_due(("instagram",), NOW, dry_run=False)["instagram"]
         self.assertEqual(r["failed"], 1)
-        self.assertEqual(transport.head_calls, [])
+        self.assertEqual(transport.get_bytes_calls, [])
         self.assertEqual(transport.calls, [])
+
+    def test_instagram_png_bytes_under_jpg_url_rejected_in_preflight(self):
+        self.store.add_post(make_post("p1", platform="instagram", status="approved"))
+        png = make_test_media(800, 600, "png")
+        transport = FakeTransport(bytes_result={
+            "status": 200, "content_type": "image/png", "content_length": str(len(png)),
+            "bytes": png, "truncated": False,
+        })
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("instagram",), NOW, dry_run=False,
+        )["instagram"]
+        self.assertEqual(r["failed"], 1)
+        self.assertIn("media_content_type", self.store.get_post("p1").last_error)
+        self.assertEqual(transport.calls, [])
+
+
+def unquote(text):
+    return urllib.parse.unquote(text)
 
 
 class ClientPayloadTests(unittest.TestCase):
@@ -284,6 +661,7 @@ class ClientPayloadTests(unittest.TestCase):
         self.assertTrue(payload["calls"][1]["url"].endswith("/<THREADS_USER_ID>/threads_publish"))
         self.assertEqual(payload["calls"][0]["form"]["media_type"], "IMAGE")
         self.assertEqual(payload["calls"][0]["form"]["text"], req.caption)
+        self.assertEqual(payload["status_checks"][0]["query"]["fields"], "status,error_message")
         self.assertEqual(client.required_permissions, ("threads_basic", "threads_content_publish"))
         with self.assertRaises(PlatformError) as ctx:
             client.dry_run_payload(make_request("threads", "https://pub.test/a.jpg", caption="x" * 501))
@@ -297,6 +675,7 @@ class ClientPayloadTests(unittest.TestCase):
         self.assertTrue(payload["calls"][1]["url"].endswith("/v27.0/<IG_USER_ID>/media_publish"))
         self.assertEqual(payload["calls"][0]["form"]["image_url"], req.image_url)
         self.assertEqual(payload["calls"][0]["form"]["caption"], req.caption)
+        self.assertEqual(payload["status_checks"][0]["query"]["fields"], "status_code,status")
         with self.assertRaises(PlatformError) as ctx:
             client.dry_run_payload(make_request("instagram", "https://pub.test/a.png"))
         self.assertEqual(ctx.exception.code, "invalid_media_format")
@@ -311,6 +690,135 @@ class ClientPayloadTests(unittest.TestCase):
         self.assertEqual(call["form"]["caption"], req.caption)
         self.assertEqual(call["form"]["published"], "true")
         self.assertEqual(client.required_permissions, ("pages_manage_posts", "pages_read_engagement", "pages_show_list"))
+
+
+class PreflightTests(unittest.TestCase):
+    def _client(self, platform, transport=None):
+        return build_client(platform, env={}, transport=transport or FakeTransport(),
+                            settings=Settings())
+
+    def _media_result(self, body, content_type):
+        return {
+            "status": 200, "content_type": content_type,
+            "content_length": str(len(body)), "bytes": body, "truncated": False,
+        }
+
+    def test_image_byte_parsers(self):
+        jpeg = make_test_media(640, 480, "jpeg")
+        png = make_test_media(320, 400, "png")
+        self.assertEqual(image_dimensions(jpeg), (640, 480, "jpeg"))
+        self.assertEqual(image_dimensions(png), (320, 400, "png"))
+        self.assertEqual(sniff_image_type(jpeg), "image/jpeg")
+        self.assertEqual(sniff_image_type(png), "image/png")
+        self.assertIsNone(image_dimensions(b"not image"))
+        self.assertEqual(sniff_image_type(b"not image"), "")
+
+    def test_threads_accepts_jpeg_and_png(self):
+        for ext, fmt in ((".jpg", "jpeg"), (".png", "png")):
+            t = FakeTransport()
+            info = self._client("threads", t).preflight_media(
+                make_request("threads", f"https://pub.test/a{ext}"),
+            )
+            self.assertEqual(info["format"], fmt)
+            self.assertEqual(info["width"], 800)
+
+    def test_preflight_rejects_tiny_width(self):
+        body = make_test_media(200, 200, "jpeg")
+        t = FakeTransport(bytes_result=self._media_result(body, "image/jpeg"))
+        with self.assertRaises(PlatformError) as ctx:
+            self._client("threads", t).preflight_media(make_request("threads", "https://pub.test/a.jpg"))
+        self.assertEqual(ctx.exception.code, "media_width_too_small")
+
+    def test_preflight_rejects_bad_aspect_ratio_for_instagram(self):
+        body = make_test_media(400, 1000, "jpeg")
+        t = FakeTransport(bytes_result=self._media_result(body, "image/jpeg"))
+        with self.assertRaises(PlatformError) as ctx:
+            self._client("instagram", t).preflight_media(
+                make_request("instagram", "https://pub.test/a.jpg"),
+            )
+        self.assertEqual(ctx.exception.code, "media_aspect_ratio")
+
+    def test_preflight_rejects_truncated_or_too_large(self):
+        body = make_test_media(800, 600, "jpeg")
+        result = self._media_result(body, "image/jpeg")
+        result["truncated"] = True
+        t = FakeTransport(bytes_result=result)
+        with self.assertRaises(PlatformError) as ctx:
+            self._client("threads", t).preflight_media(make_request("threads", "https://pub.test/a.jpg"))
+        self.assertEqual(ctx.exception.code, "media_too_large")
+
+    def test_verify_media_url_reports_ok_and_failure(self):
+        from social.platforms.base import verify_media_url
+
+        ok = verify_media_url("threads", "https://pub.test/a.jpg", Settings(), FakeTransport())
+        self.assertTrue(ok["ok"])
+        self.assertEqual(ok["format"], "jpeg")
+        bad = verify_media_url(
+            "threads", "https://pub.test/a.jpg", Settings(),
+            FakeTransport(bytes_result={"status": 404, "content_type": "text/html",
+                                        "content_length": "0", "bytes": b"", "truncated": False}),
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["code"], "media_unavailable")
+
+
+class AuthCheckTests(unittest.TestCase):
+    def test_missing_credentials_skipped_without_network(self):
+        transport = FakeTransport()
+        report = check_accounts_readonly(env={}, transport=transport, settings=Settings())
+        self.assertEqual(report["checked_count"], 0)
+        self.assertEqual(transport.get_json_calls, [])
+        for platform in ("threads", "instagram", "facebook"):
+            entry = report["platforms"][platform]
+            self.assertEqual(entry["status"], "skipped_missing_credentials")
+            self.assertTrue(entry["required_permissions"])
+
+    def test_identity_checks_use_get_only_and_never_return_tokens(self):
+        class AuthTransport:
+            def __init__(self):
+                self.urls = []
+
+            def get_json(self, url, timeout):
+                self.urls.append(url)
+                json_url = urllib.parse.unquote(url)
+                if "/content_publishing_limit" in json_url:
+                    return {"quota_usage": 2, "config": {"quota_total": 100}}
+                if "graph.threads.com" in json_url:
+                    return {"id": "uid-1", "username": "threads_user"}
+                if "/ig-1" in json_url:
+                    return {"id": "ig-1", "username": "ig_user", "account_type": "BUSINESS"}
+                return {"id": "page-1", "name": "Page", "category": "Community"}
+
+            def post_form(self, *args, **kwargs):
+                raise AssertionError("read-only check must not POST")
+
+        t = AuthTransport()
+        report = check_accounts_readonly(env=FULL_ENV, transport=t, settings=Settings())
+        self.assertEqual(report["checked_count"], 3)
+        self.assertEqual(report["platforms"]["threads"]["identity"]["username"], "threads_user")
+        self.assertEqual(report["platforms"]["instagram"]["identity"]["account_type"], "BUSINESS")
+        self.assertEqual(report["platforms"]["instagram"]["publishing_limit"]["quota_usage"], 2)
+        self.assertEqual(report["platforms"]["facebook"]["identity"]["id"], "page-1")
+        dumped = json.dumps(report, ensure_ascii=False)
+        for name in ("THREADS_ACCESS_TOKEN", "IG_ACCESS_TOKEN", "FB_PAGE_ACCESS_TOKEN"):
+            self.assertNotIn(FULL_ENV[name], dumped)
+        # All requests are GET and only identity/quota endpoints.
+        self.assertEqual(len(t.urls), 4)
+        self.assertTrue(all("access_token" in urllib.parse.unquote(u) for u in t.urls))
+
+    def test_http_error_message_redacts_token(self):
+        class FailingTransport:
+            def get_json(self, url, timeout):
+                token = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["access_token"][0]
+                raise HttpTransportError(400, f"invalid token {token} for request")
+
+        report = check_accounts_readonly(env=FULL_ENV, transport=FailingTransport(), settings=Settings())
+        dumped = json.dumps(report, ensure_ascii=False)
+        for name in ("THREADS_ACCESS_TOKEN", "IG_ACCESS_TOKEN", "FB_PAGE_ACCESS_TOKEN"):
+            self.assertNotIn(FULL_ENV[name], dumped)
+        entry = report["platforms"]["threads"]
+        self.assertEqual(entry["status"], "check_failed")
+        self.assertNotIn("token-threads-secret", entry["error"]["message"])
 
 
 from social.models import PlatformRequest

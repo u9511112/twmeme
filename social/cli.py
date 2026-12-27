@@ -18,15 +18,18 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from .authcheck import check_accounts_readonly
 from .config import (
     DEFAULT_PLATFORMS,
     Settings,
     all_credential_status,
+    authorization_plan,
     load_env_files,
     local_now,
 )
 from .models import STATUSES
 from .neon_source import NeonReadOnlySource
+from .platforms.base import verify_media_url
 from .publisher import Publisher, approve_post, reject_post
 from .scheduler import is_due, run_due
 from .selector import select_for_day
@@ -108,6 +111,19 @@ def cmd_check_credentials(args, settings: Settings, env, store: QueueStore) -> i
     return 0
 
 
+def cmd_auth_plan(args, settings: Settings, env, store: QueueStore) -> int:
+    report = authorization_plan()
+    report["credentials"] = all_credential_status(env)
+    print_report(report, as_json=args.json)
+    return 0
+
+
+def cmd_check_auth(args, settings: Settings, env, store: QueueStore) -> int:
+    report = check_accounts_readonly(env=env, settings=settings)
+    print_report(report, as_json=args.json)
+    return 0 if report.get("checked_count", 0) == 3 else 0
+
+
 def cmd_select(args, settings: Settings, env, store: QueueStore) -> int:
     now = local_now(settings, _parse_now(args.now))
     platforms = _platforms(args.platforms, settings)
@@ -115,7 +131,16 @@ def cmd_select(args, settings: Settings, env, store: QueueStore) -> int:
         settings.recent_days = args.recent_days
     source = NeonReadOnlySource()
     fetched = asyncio.run(source.fetch_candidates(settings.recent_days))
-    results = select_for_day(fetched.candidates, platforms, now=now, store=store, settings=settings)
+    media_validator = None
+    if getattr(args, "verify_media", False):
+        def media_validator(platform, candidate):
+            return verify_media_url(
+                platform, (candidate.cached_url or "").strip(), settings,
+            )
+    results = select_for_day(
+        fetched.candidates, platforms, now=now, store=store, settings=settings,
+        media_validator=media_validator,
+    )
     report = {
         "run_date": now.date().isoformat(),
         "now": now.isoformat(),
@@ -129,6 +154,7 @@ def cmd_select(args, settings: Settings, env, store: QueueStore) -> int:
         },
         "selection": [],
         "selected": [],
+        "verify_media": bool(getattr(args, "verify_media", False)),
     }
     from .captions import build_caption
     from .models import SocialPost
@@ -198,6 +224,11 @@ def cmd_select(args, settings: Settings, env, store: QueueStore) -> int:
                 print(f"    excluded: {json.dumps(item['excluded'], ensure_ascii=False, sort_keys=True)}")
             if item.get("caption_preview"):
                 print("    caption_preview: " + item["caption_preview"].replace("\n", " | "))
+            if item.get("media_verification"):
+                print("    media_verification: " + json.dumps(
+                    item["media_verification"], ensure_ascii=False, sort_keys=True,
+                    default=str,
+                ))
         if report["selected"]:
             print(f"inserted_pending_review: {len(report['selected'])}")
     return 0
@@ -241,8 +272,11 @@ def cmd_publish(args, settings: Settings, env, store: QueueStore) -> int:
     platforms = _platforms(args.platforms, settings)
     dry_run = _effective_dry_run(args)
     publisher = Publisher(store, settings, env=env)
-    result = publisher.publish_due(platforms, now, dry_run=dry_run)
+    result = publisher.publish_due(
+        platforms, now, dry_run=dry_run, verify_media=bool(getattr(args, "verify_media", False)),
+    )
     report = _publish_report(args, settings, now, platforms, result)
+    report["verify_media"] = bool(getattr(args, "verify_media", False))
     print_report(report, as_json=args.json)
     return 0
 
@@ -258,6 +292,7 @@ def cmd_run_due(args, settings: Settings, env, store: QueueStore) -> int:
         store, settings, source, now=now, dry_run=dry_run, force=args.force,
         auto_approve=args.auto_approve, platforms=platforms,
         publisher=publisher, skip_select=args.skip_select,
+        verify_media=bool(getattr(args, "verify_media", False)),
     ))
     print_report(report, as_json=args.json)
     return 0
@@ -298,12 +333,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("check-credentials", parents=[common],
                        help="report required credential variable names and presence (never values)")
-    p.set_defaults(func=cmd_check_credentials)
+    p.set_defaults(func=cmd_check_credentials, needs_store=False)
+
+    p = sub.add_parser("auth-plan", parents=[common],
+                       help="pre-login official authorization checklist and required permissions")
+    p.set_defaults(func=cmd_auth_plan, needs_store=False)
+
+    p = sub.add_parser("check-auth", parents=[common],
+                       help="read-only identity/quota check via GET when credentials exist")
+    p.set_defaults(func=cmd_check_auth, needs_store=False)
 
     p = sub.add_parser("select", parents=[common], help="select daily candidates from read-only Neon")
     p.add_argument("--now", help="ISO datetime; default local now")
     p.add_argument("--platforms", help="comma list: threads,instagram,facebook")
     p.add_argument("--recent-days", type=int)
+    p.add_argument("--verify-media", action="store_true",
+                   help="GET each chosen image, verify format/size/dimensions; fall back if unusable")
     p.add_argument("--dry-run", action="store_true",
                    help="preview selection without inserting pending_review rows")
     p.set_defaults(func=cmd_select)
@@ -330,6 +375,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--now")
     p.add_argument("--platforms")
     p.add_argument("--dry-run", action="store_true", help="preview API payloads only (default)")
+    p.add_argument("--verify-media", action="store_true",
+                   help="also GET public images and validate format/size/dimensions (dry-run shows result)")
     p.add_argument("--live", action="store_true", help="real posting; requires --ack-live and env ack")
     p.add_argument("--ack-live", action="store_true", help="explicit confirmation for --live")
     p.set_defaults(func=cmd_publish)
@@ -338,6 +385,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--now")
     p.add_argument("--platforms")
     p.add_argument("--dry-run", action="store_true", help="preview publishing only (default)")
+    p.add_argument("--verify-media", action="store_true",
+                   help="verify chosen public images before queuing/previewing")
     p.add_argument("--live", action="store_true", help="real posting; requires --ack-live and env ack")
     p.add_argument("--ack-live", action="store_true", help="explicit confirmation for --live")
     p.add_argument("--force", action="store_true", help="ignore the schedule time gate")
@@ -360,8 +409,11 @@ def main(argv: list[str] | None = None, *, env=None) -> int:
         settings = Settings.from_env(actual_env)
         if _live_requested(args) and getattr(args, "dry_run", False):
             raise RuntimeError("--live and --dry-run are mutually exclusive")
-        db_path = _resolve_db(settings, getattr(args, "db", None))
-        store = QueueStore(db_path)
+        if getattr(args, "needs_store", True):
+            db_path = _resolve_db(settings, getattr(args, "db", None))
+            store = QueueStore(db_path)
+        else:
+            store = None
     except (ValueError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -374,7 +426,8 @@ def main(argv: list[str] | None = None, *, env=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 if __name__ == "__main__":
