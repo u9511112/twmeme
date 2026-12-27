@@ -9,9 +9,14 @@ Docs checked 2026-12-27:
     Only FINISHED may be published; wait about 30s, check about once/minute
     for up to 5 minutes.
   - POST /<IG_ID>/media_publish (creation_id)
-  - Scopes (Facebook Login flow): instagram_basic, instagram_content_publish
-    (Instagram Login flow: instagram_business_basic, instagram_business_content_publish)
-  - Image: JPEG only, public URL; aspect ratio 4:5 to 1.91:1.
+  - Scopes (Facebook Login flow): instagram_basic, instagram_content_publish,
+    pages_read_engagement (app user needs MANAGE or CREATE_CONTENT on the
+    linked Page). Instagram Login flow (graph.instagram.com) uses
+    instagram_business_basic, instagram_business_content_publish only; do not
+    mix the two scope sets.
+  - Image: JPEG only, <= 8 MB, public URL; aspect ratio 4:5 to 1.91:1;
+    minimum width 320 px; actual image bytes determine dimensions when the
+    database width/height is missing.
   - 100 posts / rolling 24h (guide; older reference says 50); our default 1/day.
 """
 
@@ -79,8 +84,10 @@ class InstagramClient(PlatformClient):
                     "query": {"fields": "status_code,status",
                               "access_token": "<IG_ACCESS_TOKEN redacted>"},
                     "poll": {
-                        "wait_after_create_seconds": self.settings.container_poll_interval_seconds,
+                        "wait_after_create_seconds": self.settings.container_poll_initial_wait_seconds,
+                        "poll_interval_seconds": self.settings.container_poll_interval_seconds,
                         "max_checks": self.settings.container_poll_max_checks,
+                        "max_wait_seconds": self.settings.container_poll_timeout_seconds,
                         "publish_only_when": ["FINISHED"],
                         "published_handling": (
                             "PUBLISHED means the media was already published; do not call "

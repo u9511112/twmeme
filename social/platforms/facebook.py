@@ -6,6 +6,7 @@ Docs checked 2026-12-27:
   - POST /{page-id}/photos with url, caption, published=true (single step)
   - Permissions: pages_manage_posts, pages_read_engagement, pages_show_list
   - Uses a Page access token.
+  - Photo files must not exceed 10 MB; caption is supported.
   - A timeout or 5xx on /photos is ambiguous (the photo may exist); never
     auto-retry: mark verify_required.
 """
@@ -20,7 +21,7 @@ from .base import HttpTransportError, NetworkTransportError
 class FacebookPageClient(PlatformClient):
     platform = "facebook"
     max_caption_len = 5000  # keep social copy short even though Feed allows much longer
-    media_max_bytes = 30 * 1024 * 1024
+    media_max_bytes = 10 * 1024 * 1024
     allowed_content_types = ("image/jpeg", "image/png")
     min_width = 0
     min_aspect = None

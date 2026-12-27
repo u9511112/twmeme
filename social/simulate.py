@@ -119,8 +119,8 @@ class SimulationTransport:
             self.calls["threads_status"] += 1
             assert qs.get("fields") == ["status,error_message"], qs
             self.threads_checks += 1
-            # First publish attempt sees IN_PROGRESS for all max checks (3).
-            if self.threads_checks <= 3:
+            # First publish attempt sees IN_PROGRESS for all max checks (5).
+            if self.threads_checks <= 5:
                 return {"status": "IN_PROGRESS"}
             return {"status": "FINISHED"}
         if "/igc-" in parsed.path:
@@ -179,13 +179,18 @@ async def _scenario_main_flow(tmp: Path, results: list, settings_base: Settings)
     store = QueueStore(db)
     settings = Settings(
         sqlite_path=str(db),
-        container_poll_interval_seconds=0,
-        container_poll_max_checks=3,
+        container_poll_initial_wait_seconds=30,
+        container_poll_interval_seconds=60,
+        container_poll_max_checks=5,
+        container_poll_timeout_seconds=300,
         per_platform_per_day=1,
         retry_base_seconds=60,
     )
     transport = SimulationTransport()
-    publisher = Publisher(store, settings, env=FULL_ENV, transport=transport)
+    simulated_waits: list[float] = []
+    publisher = Publisher(
+        store, settings, env=FULL_ENV, transport=transport, sleep=simulated_waits.append,
+    )
     source = FakeSource(sim_candidates(now))
     try:
         # 1. Selection only queues pending_review; nothing posts.
@@ -221,22 +226,26 @@ async def _scenario_main_flow(tmp: Path, results: list, settings_base: Settings)
                 and pub1["facebook"]["posted"] == 1
                 and store.get_post(threads_post.id).status == "retry_wait"
                 and store.get_post(threads_post.id).remote_container_id == "thc-1"
-                and transport.calls["threads_status"] == 3
+                and transport.calls["threads_status"] == 5
                 and transport.calls["ig_status"] == 2
                 and transport.calls["threads_publish"] == 0
+                and simulated_waits == [30.0, 60.0, 60.0, 60.0, 60.0, 30.0, 60.0]
             ),
             "detail": {
                 "threads": pub1["threads"]["retry_scheduled"],
                 "instagram": pub1["instagram"]["posted"],
                 "facebook": pub1["facebook"]["posted"],
                 "container_kept": store.get_post(threads_post.id).remote_container_id,
+                "simulated_wait_schedule_seconds": list(simulated_waits),
             },
         })
 
         # 3. Second attempt (after retry delay) reuses the container, status FINISHED,
         #    publishes once. No second container is created.
+        waits_after_retry = list(simulated_waits)
         t2 = t1 + timedelta(seconds=61)
         pub2 = publisher.publish_due(("threads",), t2, dry_run=False)
+        retry_waits = simulated_waits[len(waits_after_retry):]
         tp = store.get_post(threads_post.id)
         # 4. Repeat run does not publish again.
         calls_before = dict(transport.calls)
@@ -250,6 +259,7 @@ async def _scenario_main_flow(tmp: Path, results: list, settings_base: Settings)
                 and tp.attempts == 2
                 and transport.calls["threads_create"] == 1
                 and transport.calls["threads_publish"] == 1
+                and retry_waits == [30.0]
                 and pub3["threads"]["due"] == 0 and pub3["instagram"]["due"] == 0
                 and pub3["facebook"]["due"] == 0
                 and transport.calls == calls_before
@@ -258,6 +268,7 @@ async def _scenario_main_flow(tmp: Path, results: list, settings_base: Settings)
                 "threads_attempts": tp.attempts,
                 "threads_create_calls": transport.calls["threads_create"],
                 "threads_publish_calls": transport.calls["threads_publish"],
+                "retry_wait_seconds_simulated": retry_waits,
                 "repeat_run_due": 0,
             },
         })
@@ -401,9 +412,12 @@ async def _scenario_main_flow(tmp: Path, results: list, settings_base: Settings)
         assert store5.add_post(sim_post("sp_igpub", "instagram", "igpub",
                                         now.date(), status="approved"))
         tpub = SimulationTransport(ig_always_published=True)
-        pub = Publisher(store5, Settings(sqlite_path=str(db5), container_poll_interval_seconds=0,
+        ig_waits: list[float] = []
+        pub = Publisher(store5, Settings(sqlite_path=str(db5),
+                                         container_poll_initial_wait_seconds=0,
+                                         container_poll_interval_seconds=0,
                                          container_poll_max_checks=2),
-                        env=FULL_ENV, transport=tpub)
+                        env=FULL_ENV, transport=tpub, sleep=ig_waits.append)
         rep = pub.publish_due(("instagram",), now, dry_run=False)["instagram"]
         results.append({
             "name": "ig_published_container_not_republished",

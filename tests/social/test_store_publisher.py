@@ -222,7 +222,7 @@ class StoreTests(unittest.TestCase):
 class PublisherTests(unittest.TestCase):
     def setUp(self):
         self.store = QueueStore(":memory:")
-        self.settings = Settings()
+        self.settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0)
 
     def tearDown(self):
         self.store.close()
@@ -395,7 +395,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_container_in_progress_then_retry_reuses_container(self):
         self.store.add_post(make_post("p1", status="approved"))
-        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=3)
+        settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0, container_poll_max_checks=3)
         transport = FakeTransport(
             status_script=[
                 {"status": "IN_PROGRESS"}, {"status": "IN_PROGRESS"}, {"status": "IN_PROGRESS"},
@@ -426,7 +426,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_container_error_resets_container_and_retries(self):
         self.store.add_post(make_post("p1", status="approved", remote_container_id="bad-container"))
-        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=2)
+        settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0, container_poll_max_checks=2)
         transport = FakeTransport(status_script=[
             {"status": "ERROR", "error_message": "bad image"},
             {"status": "FINISHED"},
@@ -447,7 +447,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_container_expired_resets_container(self):
         self.store.add_post(make_post("p1", status="approved", remote_container_id="old-container"))
-        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=1)
+        settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0, container_poll_max_checks=1)
         transport = FakeTransport(status_script=[{"status": "EXPIRED"}])
         pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
         r = pub.publish_due(("threads",), NOW, dry_run=False)["threads"]
@@ -459,7 +459,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_threads_published_container_uses_official_idempotent_publish(self):
         self.store.add_post(make_post("p1", status="approved", remote_container_id="c-pub"))
-        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=1)
+        settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0, container_poll_max_checks=1)
         transport = FakeTransport(
             status_script=[{"status": "PUBLISHED"}],
             post_script=[{"id": "existing-post-id"}],
@@ -475,7 +475,7 @@ class PublisherTests(unittest.TestCase):
     def test_instagram_published_container_never_republished(self):
         self.store.add_post(make_post("p1", platform="instagram", status="approved",
                                       remote_container_id="igc-pub"))
-        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=1)
+        settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0, container_poll_max_checks=1)
         transport = FakeTransport(status_script=[{"status_code": "PUBLISHED"}])
         pub = self._publisher(env=FULL_ENV, transport=transport, settings=settings)
         r = pub.publish_due(("instagram",), NOW, dry_run=False)["instagram"]
@@ -491,7 +491,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_instagram_container_in_progress_then_finished(self):
         self.store.add_post(make_post("p1", platform="instagram", status="approved"))
-        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=3)
+        settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0, container_poll_max_checks=3)
         transport = FakeTransport(
             status_script=[
                 {"status_code": "IN_PROGRESS"}, {"status_code": "FINISHED"},
@@ -507,7 +507,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_instagram_image_polling_timeout_keeps_container_for_retry(self):
         self.store.add_post(make_post("p1", platform="instagram", status="approved"))
-        settings = Settings(container_poll_interval_seconds=0, container_poll_max_checks=2)
+        settings = Settings(container_poll_initial_wait_seconds=0, container_poll_interval_seconds=0, container_poll_max_checks=2)
         transport = FakeTransport(
             status_script=[{"status_code": "IN_PROGRESS"}, {"status_code": "IN_PROGRESS"}],
             post_script=[{"id": "igc-keep"}],
@@ -624,6 +624,63 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(any("status_code" in unquote(u["url"])
                             for u in transport.get_json_calls))
 
+    def test_default_container_poll_schedule_uses_official_timing(self):
+        self.store.add_post(make_post("p1", status="approved"))
+        settings = Settings()  # defaults: 30s initial wait, 60s interval, 5 checks, 300s timeout
+        transport = FakeTransport(
+            status_script=[{"status": "IN_PROGRESS"}] * 5,
+            post_script=[{"id": "c-slow"}],
+        )
+        waits: list[float] = []
+        pub = Publisher(self.store, settings, env=FULL_ENV, transport=transport,
+                        sleep=waits.append)
+        r = pub.publish_due(("threads",), NOW, dry_run=False)["threads"]
+        self.assertEqual(r["retry_scheduled"], 1)
+        self.assertEqual(transport.get_json_calls and len(transport.get_json_calls), 5)
+        self.assertEqual(waits, [30.0, 60.0, 60.0, 60.0, 60.0])
+        self.assertEqual(transport.post_calls, 1)  # only create; never publish before FINISHED
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "retry_wait")
+        self.assertEqual(post.remote_container_id, "c-slow")
+
+    def test_instagram_default_poll_schedule_uses_official_timing(self):
+        self.store.add_post(make_post("p1", platform="instagram", status="approved"))
+        transport = FakeTransport(
+            status_script=[
+                {"status_code": "IN_PROGRESS"}, {"status_code": "IN_PROGRESS"},
+                {"status_code": "FINISHED"},
+            ],
+            post_script=[{"id": "igc-slow"}, {"id": "ig-post-1"}],
+        )
+        waits: list[float] = []
+        pub = Publisher(self.store, Settings(), env=FULL_ENV, transport=transport,
+                        sleep=waits.append)
+        r = pub.publish_due(("instagram",), NOW, dry_run=False)["instagram"]
+        self.assertEqual(r["posted"], 1)
+        self.assertEqual(waits, [30.0, 60.0, 60.0])
+        self.assertEqual(len(transport.get_json_calls), 3)
+
+    def test_poll_timeout_bounds_total_wait(self):
+        self.store.add_post(make_post("p1", status="approved"))
+        settings = Settings(
+            container_poll_initial_wait_seconds=30,
+            container_poll_interval_seconds=60,
+            container_poll_max_checks=5,
+            container_poll_timeout_seconds=120,
+        )
+        transport = FakeTransport(
+            status_script=[{"status": "IN_PROGRESS"}] * 5,
+            post_script=[{"id": "c-timeout"}],
+        )
+        waits: list[float] = []
+        pub = Publisher(self.store, settings, env=FULL_ENV, transport=transport,
+                        sleep=waits.append)
+        r = pub.publish_due(("threads",), NOW, dry_run=False)["threads"]
+        self.assertEqual(r["retry_scheduled"], 1)
+        self.assertEqual(waits, [30.0, 60.0])
+        self.assertLessEqual(sum(waits), 120.0)
+        self.assertEqual(len(transport.get_json_calls), 2)
+
     def test_png_rejected_for_instagram_before_network(self):
         self.store.add_post(make_post("p1", platform="instagram",
                                       image_url="https://pub.test/m1.png"))
@@ -662,6 +719,11 @@ class ClientPayloadTests(unittest.TestCase):
         self.assertEqual(payload["calls"][0]["form"]["media_type"], "IMAGE")
         self.assertEqual(payload["calls"][0]["form"]["text"], req.caption)
         self.assertEqual(payload["status_checks"][0]["query"]["fields"], "status,error_message")
+        poll = payload["status_checks"][0]["poll"]
+        self.assertEqual(poll["wait_after_create_seconds"], 30.0)
+        self.assertEqual(poll["poll_interval_seconds"], 60.0)
+        self.assertEqual(poll["max_checks"], 5)
+        self.assertEqual(poll["max_wait_seconds"], 300.0)
         self.assertEqual(client.required_permissions, ("threads_basic", "threads_content_publish"))
         with self.assertRaises(PlatformError) as ctx:
             client.dry_run_payload(make_request("threads", "https://pub.test/a.jpg", caption="x" * 501))
@@ -676,9 +738,34 @@ class ClientPayloadTests(unittest.TestCase):
         self.assertEqual(payload["calls"][0]["form"]["image_url"], req.image_url)
         self.assertEqual(payload["calls"][0]["form"]["caption"], req.caption)
         self.assertEqual(payload["status_checks"][0]["query"]["fields"], "status_code,status")
+        self.assertEqual(payload["status_checks"][0]["poll"]["wait_after_create_seconds"], 30.0)
+        self.assertEqual(payload["status_checks"][0]["poll"]["poll_interval_seconds"], 60.0)
+        self.assertEqual(payload["status_checks"][0]["poll"]["max_checks"], 5)
+        self.assertEqual(client.required_permissions, (
+            "instagram_basic", "instagram_content_publish", "pages_read_engagement",
+        ))
         with self.assertRaises(PlatformError) as ctx:
             client.dry_run_payload(make_request("instagram", "https://pub.test/a.png"))
         self.assertEqual(ctx.exception.code, "invalid_media_format")
+
+    def test_instagram_login_flow_uses_separate_scope_set(self):
+        client = build_client(
+            "instagram",
+            env={"IG_API_BASE_URL": "https://graph.instagram.com"},
+            transport=FakeTransport(), settings=Settings(),
+        )
+        self.assertEqual(client.required_permissions, (
+            "instagram_business_basic", "instagram_business_content_publish",
+        ))
+        # Explicit Facebook graph base keeps the Facebook Login scope set.
+        fb = build_client(
+            "instagram",
+            env={"IG_API_BASE_URL": "https://graph.facebook.com"},
+            transport=FakeTransport(), settings=Settings(),
+        )
+        self.assertEqual(fb.required_permissions, (
+            "instagram_basic", "instagram_content_publish", "pages_read_engagement",
+        ))
 
     def test_facebook_payload(self):
         client = build_client("facebook", env={}, transport=FakeTransport(), settings=Settings())
@@ -738,6 +825,42 @@ class PreflightTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "media_aspect_ratio")
 
+    def test_media_size_limits_match_official_limits(self):
+        fb = self._client("facebook")
+        self.assertEqual(fb.media_max_bytes, 10 * 1024 * 1024)
+        fb.validate_media_profile(content_type="image/jpeg", width=800, height=600,
+                                  length=10 * 1024 * 1024)
+        with self.assertRaises(PlatformError) as ctx:
+            fb.validate_media_profile(content_type="image/jpeg", width=800, height=600,
+                                      length=10 * 1024 * 1024 + 1)
+        self.assertEqual(ctx.exception.code, "media_too_large")
+        ig = self._client("instagram")
+        self.assertEqual(ig.media_max_bytes, 8 * 1024 * 1024)
+        ig.validate_media_profile(content_type="image/jpeg", width=800, height=600,
+                                  length=8 * 1024 * 1024)
+        with self.assertRaises(PlatformError) as ctx:
+            ig.validate_media_profile(content_type="image/jpeg", width=800, height=600,
+                                      length=8 * 1024 * 1024 + 1)
+        self.assertEqual(ctx.exception.code, "media_too_large")
+
+    def test_instagram_aspect_ratio_boundaries_from_actual_bytes(self):
+        ig = self._client("instagram")
+        for width, height in ((800, 1000), (1910, 1000)):  # 0.8 and 1.91 inclusive
+            body = make_test_media(width, height, "jpeg")
+            t = FakeTransport(bytes_result=self._media_result(body, "image/jpeg"))
+            info = self._client("instagram", t).preflight_media(
+                make_request("instagram", "https://pub.test/a.jpg"),
+            )
+            self.assertEqual((info["width"], info["height"]), (width, height))
+        for width, height in ((799, 1000), (1911, 1000)):
+            body = make_test_media(width, height, "jpeg")
+            t = FakeTransport(bytes_result=self._media_result(body, "image/jpeg"))
+            with self.assertRaises(PlatformError) as ctx:
+                self._client("instagram", t).preflight_media(
+                    make_request("instagram", "https://pub.test/a.jpg"),
+                )
+            self.assertEqual(ctx.exception.code, "media_aspect_ratio")
+
     def test_preflight_rejects_truncated_or_too_large(self):
         body = make_test_media(800, 600, "jpeg")
         result = self._media_result(body, "image/jpeg")
@@ -772,6 +895,27 @@ class AuthCheckTests(unittest.TestCase):
             entry = report["platforms"][platform]
             self.assertEqual(entry["status"], "skipped_missing_credentials")
             self.assertTrue(entry["required_permissions"])
+        ig = report["platforms"]["instagram"]
+        self.assertEqual(ig["login_flow"], "facebook_login")
+        self.assertEqual(ig["required_permissions"], [
+            "instagram_basic", "instagram_content_publish", "pages_read_engagement",
+        ])
+        self.assertEqual(len(ig["account_prerequisites"]), 2)
+        self.assertIn("MANAGE or CREATE_CONTENT", ig["account_prerequisites"][1])
+
+    def test_check_accounts_instagram_login_flow_scopes(self):
+        transport = FakeTransport()
+        report = check_accounts_readonly(
+            env={"IG_API_BASE_URL": "https://graph.instagram.com"},
+            transport=transport, settings=Settings(),
+        )
+        ig = report["platforms"]["instagram"]
+        self.assertEqual(ig["login_flow"], "instagram_login")
+        self.assertEqual(ig["required_permissions"], [
+            "instagram_business_basic", "instagram_business_content_publish",
+        ])
+        self.assertIn("instagram_business_*", ig["live_scope_verification"])
+        self.assertEqual(transport.get_json_calls, [])
 
     def test_identity_checks_use_get_only_and_never_return_tokens(self):
         class AuthTransport:

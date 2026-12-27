@@ -13,8 +13,9 @@ from typing import Any
 from .config import (
     CREDENTIAL_NAMES,
     RECOMMENDED_PERMISSIONS,
-    REQUIRED_PERMISSIONS,
     Settings,
+    instagram_login_flow,
+    required_permissions_for,
 )
 from .platforms.base import (
     HttpTransportError,
@@ -67,13 +68,28 @@ def check_accounts_readonly(env=None, transport=None, settings: Settings | None 
         entry: dict[str, Any] = {
             "platform": platform,
             "required_env": list(required_env),
-            "required_permissions": list(REQUIRED_PERMISSIONS[platform]),
+            "required_permissions": list(required_permissions_for(platform, env)),
             "recommended_permissions": list(RECOMMENDED_PERMISSIONS[platform]),
             "live_scope_verification": (
                 "scopes/publish permission cannot be fully confirmed by a read-only call; "
                 "confirm in Meta App Dashboard token debugger before live"
             ),
         }
+        if platform == "instagram":
+            entry["login_flow"] = instagram_login_flow(env)
+            entry["account_prerequisites"] = [
+                "Instagram professional account linked to a Facebook Page",
+                "App user can perform MANAGE or CREATE_CONTENT on the linked Page",
+            ]
+            if entry["login_flow"] == "instagram_login":
+                entry["live_scope_verification"] += (
+                    "; Instagram Login flow uses instagram_business_* scopes only"
+                )
+            else:
+                entry["live_scope_verification"] += (
+                    "; Facebook Login flow needs instagram_basic, instagram_content_publish, "
+                    "and pages_read_engagement (do not mix instagram_business_* scopes)"
+                )
         report["all_credentials_present"][platform] = not missing
         if missing:
             entry["status"] = "skipped_missing_credentials"

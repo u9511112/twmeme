@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable
 
-from ..config import CREDENTIAL_NAMES, REQUIRED_PERMISSIONS, Settings
+from ..config import CREDENTIAL_NAMES, Settings, required_permissions_for
 from ..models import (
     CredentialMissing,
     PlatformError,
@@ -200,7 +200,7 @@ class PlatformClient:
         self.settings = settings or Settings.from_env(self.env)
         self.sleep = sleep or time.sleep
         self.required_env = CREDENTIAL_NAMES[self.platform]
-        self.required_permissions = REQUIRED_PERMISSIONS[self.platform]
+        self.required_permissions = required_permissions_for(self.platform, self.env)
 
     # ---- credentials -------------------------------------------------
     def credential_status(self) -> dict:
@@ -387,12 +387,27 @@ class PlatformClient:
         return result if isinstance(result, dict) else {}
 
     def _poll_container(self, fetch_status: Callable[[], dict]) -> tuple[str, dict]:
-        """Poll container status; only FINISHED (or PUBLISHED) stops early."""
-        interval = float(self.settings.container_poll_interval_seconds)
+        """Poll container status; only FINISHED (or PUBLISHED) stops early.
+
+        Meta guidance: wait about 30 seconds after creating a container, then
+        query status about once per minute for no more than 5 minutes.
+        """
+        initial_wait = max(0.0, float(self.settings.container_poll_initial_wait_seconds))
+        interval = max(0.0, float(self.settings.container_poll_interval_seconds))
+        timeout = max(0.0, float(self.settings.container_poll_timeout_seconds))
         checks = max(1, int(self.settings.container_poll_max_checks))
         last_info: dict = {}
         last_status = "UNKNOWN"
+        elapsed = 0.0
+        wait = initial_wait
         for i in range(checks):
+            if wait > 0:
+                sleep_for = wait
+                if timeout > 0:
+                    sleep_for = min(sleep_for, max(0.0, timeout - elapsed))
+                if sleep_for > 0:
+                    self.sleep(sleep_for)
+                    elapsed += sleep_for
             info = fetch_status() or {}
             last_info = info
             status = str(info.get("status") or info.get("status_code") or "").upper()
@@ -400,8 +415,12 @@ class PlatformClient:
                 last_status = status
             if status in ("FINISHED", "PUBLISHED", "ERROR", "EXPIRED"):
                 return status, info
-            if i < checks - 1 and interval > 0:
-                self.sleep(interval)
+            if i < checks - 1:
+                if timeout > 0 and elapsed >= timeout:
+                    break
+                wait = interval
+                if timeout > 0 and elapsed + wait > timeout:
+                    break
         return last_status, last_info
 
 

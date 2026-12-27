@@ -309,6 +309,7 @@ def select_for_day(candidates: list[Candidate], platforms: tuple[str, ...], *,
             verification_notes.append({
                 "meme_id": res.chosen.id,
                 "platform": platform,
+                "code": verdict.get("code"),
                 "error": verdict.get("error"),
                 "reason": verdict.get("reason"),
             })

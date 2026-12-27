@@ -32,18 +32,42 @@ CREDENTIAL_NAMES = {
 REQUIRED_PERMISSIONS = {
     "threads": ("threads_basic", "threads_content_publish"),
     # Facebook Login flow (graph.facebook.com) with a Page access token linked
-    # to the Instagram professional account. Instagram Login flow
+    # to the Instagram professional account. Creating a media container also
+    # requires pages_read_engagement. Instagram Login flow
     # (graph.instagram.com) uses instagram_business_basic and
-    # instagram_business_content_publish with an Instagram User access token.
-    "instagram": ("instagram_basic", "instagram_content_publish"),
+    # instagram_business_content_publish with an Instagram User access token;
+    # do not mix the two scope sets.
+    "instagram": ("instagram_basic", "instagram_content_publish", "pages_read_engagement"),
     "facebook": ("pages_manage_posts", "pages_read_engagement", "pages_show_list"),
 }
 
 RECOMMENDED_PERMISSIONS = {
     "threads": (),
-    "instagram": ("pages_read_engagement",),
+    "instagram": (),
     "facebook": ("pages_manage_engagement",),
 }
+
+INSTAGRAM_LOGIN_BASE_URL = "https://graph.instagram.com"
+INSTAGRAM_LOGIN_SCOPES = (
+    "instagram_business_basic",
+    "instagram_business_content_publish",
+)
+
+
+def instagram_login_flow(env=None) -> str:
+    """Return 'instagram_login' only when IG_API_BASE_URL points to it."""
+    env = os.environ if env is None else env
+    base = str(env.get("IG_API_BASE_URL", "")).strip().rstrip("/").lower()
+    if base.startswith(INSTAGRAM_LOGIN_BASE_URL):
+        return "instagram_login"
+    return "facebook_login"
+
+
+def required_permissions_for(platform: str, env=None) -> tuple[str, ...]:
+    """Effective permissions for the selected login flow (never mixed)."""
+    if platform == "instagram" and instagram_login_flow(env) == "instagram_login":
+        return INSTAGRAM_LOGIN_SCOPES
+    return REQUIRED_PERMISSIONS[platform]
 
 # Final pre-login authorization checklist. Values are env variable *names* only.
 AUTHORIZATION_GUIDE = {
@@ -82,16 +106,23 @@ AUTHORIZATION_GUIDE = {
         "alternative_login_flow": {
             "api_base": "https://graph.instagram.com/v27.0",
             "token_type": "Instagram User access token",
-            "required_scopes": ["instagram_business_basic", "instagram_business_content_publish"],
+            "required_scopes": list(INSTAGRAM_LOGIN_SCOPES),
+            "note": "Use only with IG_API_BASE_URL=https://graph.instagram.com; do not mix with Facebook Login scopes.",
         },
         "publishing_limits": "Guide: 100 API-published posts per rolling 24h; default here 1/day",
-        "media_limits": "JPEG only (no MPO/JPS); public URL; aspect ratio 4:5 to 1.91:1; width 320-1440 acceptable (verify in preflight)",
-        "container_status": "GET /{ig-container-id}?fields=status_code,status -> IN_PROGRESS|FINISHED|ERROR|EXPIRED|PUBLISHED; publish only when FINISHED; retry attempt after 400 subcode 2207027 or check status",
+        "media_limits": "JPEG only (no MPO/JPS); <= 8 MB; aspect ratio 4:5 to 1.91:1; minimum width 320 px (wider than 1440 px is scaled down); public URL; actual image bytes determine format/dimensions when DB width/height is missing",
+        "container_status": "GET /{ig-container-id}?fields=status_code,status -> IN_PROGRESS|FINISHED|ERROR|EXPIRED|PUBLISHED; publish only when FINISHED; wait about 30s, then query about once per minute for <=5min; retry attempt after 400 subcode 2207027 or check status",
+        "account_prerequisites": [
+            "Target must be an Instagram professional account linked to a Facebook Page.",
+            "The app user must be able to perform the MANAGE or CREATE_CONTENT task on that linked Page.",
+            "Complete Page Publishing Authorization (PPA) for the Page if required.",
+        ],
         "pre_login_steps": [
-            "Confirm target is an Instagram professional account linked to a Facebook Page.",
+            "Confirm target is an Instagram professional account linked to a Facebook Page; confirm the app user has MANAGE or CREATE_CONTENT on that Page.",
             "Complete Page Publishing Authorization (PPA) for the Page if required.",
             "Create/confirm Meta app with Instagram Graph API and Facebook Login for Business (or Instagram Login); add target Page/IG account roles for development.",
-            "Add instagram_basic and instagram_content_publish (Facebook Login flow) plus pages_read_engagement; request Advanced Access before posting for non-testers.",
+            "Add instagram_basic, instagram_content_publish and pages_read_engagement (Facebook Login flow); request Advanced Access before posting for non-testers.",
+            "Do not mix Instagram Login scopes (instagram_business_basic, instagram_business_content_publish) into the Facebook Login flow. Only when IG_API_BASE_URL=https://graph.instagram.com, use the Instagram Login scopes instead of the Facebook Login scopes.",
             "Obtain IG professional account id and Page access token; store only in Doppler/env, never in repo.",
             "Run scripts/social/check-auth.ps1 (read-only) before enabling live.",
         ],
@@ -110,7 +141,7 @@ AUTHORIZATION_GUIDE = {
         "required_scopes": list(REQUIRED_PERMISSIONS["facebook"]),
         "recommended_scopes": list(RECOMMENDED_PERMISSIONS["facebook"]),
         "publishing_limits": "Page posts: use POST /{page-id}/photos with url, caption, published=true; schedule only via /feed if ever needed",
-        "media_limits": "Photo upload via public url; JPEG/PNG (<=30 MB local guard)",
+        "media_limits": "Page photo via public url; JPEG/PNG; files must not exceed 10 MB (local preflight guard 10 MB); caption supported; PNG over 1 MB may look pixelated",
         "container_status": "Single-step /photos publish (no container); ambiguous network/timeout results require manual verification and are not auto-retried",
         "pre_login_steps": [
             "Confirm target is a Facebook Page and the app user can perform CREATE_CONTENT/MANAGE tasks on it.",
@@ -175,8 +206,10 @@ class Settings:
     distinct_across_platforms: bool = True
     require_meme_signal: bool = True
     exclude_low_meme_format: bool = True
-    container_poll_interval_seconds: float = 30.0
-    container_poll_max_checks: int = 10
+    container_poll_initial_wait_seconds: float = 30.0
+    container_poll_interval_seconds: float = 60.0
+    container_poll_max_checks: int = 5
+    container_poll_timeout_seconds: float = 300.0
     publishing_stale_seconds: int = 900
     media_get_max_bytes: int = 16 * 1024 * 1024
     graph_version: str = "v27.0"
@@ -219,8 +252,10 @@ class Settings:
             distinct_across_platforms=env.get("SOCIAL_DISTINCT_ACROSS_PLATFORMS", "1") not in ("0", "false", "False"),
             require_meme_signal=env.get("SOCIAL_REQUIRE_MEME_SIGNAL", "1") not in ("0", "false", "False"),
             exclude_low_meme_format=env.get("SOCIAL_EXCLUDE_LOW_MEME_FORMAT", "1") not in ("0", "false", "False"),
-            container_poll_interval_seconds=float(env.get("SOCIAL_CONTAINER_POLL_INTERVAL_SECONDS", "30")),
-            container_poll_max_checks=int(env.get("SOCIAL_CONTAINER_POLL_MAX_CHECKS", "10")),
+            container_poll_initial_wait_seconds=float(env.get("SOCIAL_CONTAINER_POLL_INITIAL_WAIT_SECONDS", "30")),
+            container_poll_interval_seconds=float(env.get("SOCIAL_CONTAINER_POLL_INTERVAL_SECONDS", "60")),
+            container_poll_max_checks=int(env.get("SOCIAL_CONTAINER_POLL_MAX_CHECKS", "5")),
+            container_poll_timeout_seconds=float(env.get("SOCIAL_CONTAINER_POLL_TIMEOUT_SECONDS", "300")),
             publishing_stale_seconds=int(env.get("SOCIAL_PUBLISHING_STALE_SECONDS", "900")),
             graph_version=env.get("META_GRAPH_VERSION", "v27.0"),
             threads_base_url=env.get("THREADS_API_BASE_URL", "https://graph.threads.com/v1.0"),
@@ -241,10 +276,11 @@ def credential_status(platform: str, env=None) -> dict:
         "present": present,
         "missing": missing,
         "complete": not missing,
-        "required_permissions": list(REQUIRED_PERMISSIONS[platform]),
+        "required_permissions": required_permissions_for(platform, env),
         "recommended_permissions": list(RECOMMENDED_PERMISSIONS[platform]),
-        "token_type": guide["token_type"],
         "login_flow": guide["login_flow"],
+        **({"active_login_flow": instagram_login_flow(env)} if platform == "instagram" else {}),
+        "token_type": guide["token_type"],
         "api_base": guide["api_base"],
         "docs": list(guide["docs"]),
     }

@@ -224,6 +224,46 @@ class SchedulerTests(unittest.TestCase):
             self.assertTrue(item["media_verification"]["ok"])
             self.assertEqual(item["media_verification"]["format"], "jpeg")
 
+    def test_run_due_verify_media_uses_actual_bytes_when_db_dimensions_missing(self):
+        from social.platforms.base import make_test_media
+
+        class MediaTransport:
+            def __init__(self):
+                self.urls = []
+
+            def get_bytes(self, url, timeout, max_bytes=16 * 1024 * 1024):
+                self.urls.append(url)
+                if "/m1.jpg" in url:
+                    # Bad IG aspect ratio (400x1000 = 0.4) detected from real bytes.
+                    body = make_test_media(400, 1000, "jpeg")
+                else:
+                    body = make_test_media(800, 600, "jpeg")
+                return {"status": 200, "content_type": "image/jpeg",
+                        "content_length": str(len(body)), "bytes": body, "truncated": False}
+
+        media = MediaTransport()
+        bad = cand("m1", like_count=1000)
+        bad.width = None
+        bad.height = None
+        good = cand("m2", like_count=10)
+        good.width = None
+        good.height = None
+        self.assertEqual(bad.width, None)
+        self.assertEqual(good.width, None)
+        source = FakeSource([bad, good])
+        report = asyncio.run(run_due(
+            self.store, self.settings, source, now=datetime(2026, 12, 26, 20, 0, tzinfo=TPE),
+            force=True, dry_run=True, platforms=("instagram",), verify_media=True,
+            media_transport=media,
+        ))
+        chosen = report["selection"][0]
+        self.assertEqual(chosen["chosen_meme_id"], "m2")
+        self.assertEqual(chosen["media_verification"]["width"], 800)
+        self.assertEqual(chosen["media_verification"]["height"], 600)
+        self.assertEqual(chosen["media_verification"]["rejected_before"][0]["code"],
+                         "media_aspect_ratio")
+        self.assertEqual(chosen["media_verification"]["rejected_before"][0]["meme_id"], "m1")
+
     def test_run_due_verify_media_falls_back_when_first_image_bad(self):
         from social.platforms.base import make_test_media
 
@@ -416,7 +456,7 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(
             data["platforms"]["instagram"]["required_scopes"],
-            ["instagram_basic", "instagram_content_publish"],
+            ["instagram_basic", "instagram_content_publish", "pages_read_engagement"],
         )
         self.assertIn("pages_manage_posts", data["platforms"]["facebook"]["required_scopes"])
         self.assertEqual(

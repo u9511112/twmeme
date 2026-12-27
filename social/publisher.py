@@ -56,17 +56,19 @@ def reject_post(store: QueueStore, post_id: str, reason: str = "", now: datetime
 
 class Publisher:
     def __init__(self, store: QueueStore, settings: Settings, *, env=None,
-                 transport=None, clients: dict | None = None):
+                 transport=None, clients: dict | None = None, sleep=None):
         self.store = store
         self.settings = settings
         self.env = env
         self.transport = transport
         self.clients = clients
+        self.sleep = sleep
 
     def _client(self, platform: str):
         if self.clients and platform in self.clients:
             return self.clients[platform]
-        return build_client(platform, env=self.env, transport=self.transport, settings=self.settings)
+        return build_client(platform, env=self.env, transport=self.transport,
+                            settings=self.settings, sleep=self.sleep)
 
     def publish_due(self, platforms: tuple[str, ...], now: datetime, *,
                     dry_run: bool = True, verify_media: bool = False) -> dict:

@@ -10,9 +10,9 @@ CLIENT_CLASSES = {
 }
 
 
-def build_client(platform: str, env=None, transport=None, settings=None) -> PlatformClient:
+def build_client(platform: str, env=None, transport=None, settings=None, sleep=None) -> PlatformClient:
     cls = CLIENT_CLASSES[platform]
-    return cls(env=env, transport=transport, settings=settings)
+    return cls(env=env, transport=transport, settings=settings, sleep=sleep)
 
 
 __all__ = [

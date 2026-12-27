@@ -67,8 +67,10 @@ class ThreadsClient(PlatformClient):
                     "query": {"fields": "status,error_message",
                               "access_token": "<THREADS_ACCESS_TOKEN redacted>"},
                     "poll": {
-                        "wait_after_create_seconds": self.settings.container_poll_interval_seconds,
+                        "wait_after_create_seconds": self.settings.container_poll_initial_wait_seconds,
+                        "poll_interval_seconds": self.settings.container_poll_interval_seconds,
                         "max_checks": self.settings.container_poll_max_checks,
+                        "max_wait_seconds": self.settings.container_poll_timeout_seconds,
                         "publish_only_when": ["FINISHED"],
                         "published_handling": (
                             "PUBLISHED means already posted; threads_publish with the same "
