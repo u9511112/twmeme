@@ -113,13 +113,12 @@ def check_accounts_readonly(env=None, transport=None, settings: Settings | None 
             ig_id = str(env["IG_USER_ID"]).strip()
             data, err = _safe_get_json(
                 transport, f"{ig_root}/{ig_id}",
-                {"fields": "id,username,account_type", "access_token": token}, timeout,
+                {"fields": "id,username", "access_token": token}, timeout,
             )
             if data is not None:
                 identity = {
                     "id": data.get("id"),
                     "username": data.get("username"),
-                    "account_type": data.get("account_type"),
                 }
             error = err
             quota, quota_err = _safe_get_json(

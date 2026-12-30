@@ -930,7 +930,7 @@ class AuthCheckTests(unittest.TestCase):
                 if "graph.threads.com" in json_url:
                     return {"id": "uid-1", "username": "threads_user"}
                 if "/ig-1" in json_url:
-                    return {"id": "ig-1", "username": "ig_user", "account_type": "BUSINESS"}
+                    return {"id": "ig-1", "username": "ig_user"}
                 return {"id": "page-1", "name": "Page", "category": "Community"}
 
             def post_form(self, *args, **kwargs):
@@ -940,7 +940,7 @@ class AuthCheckTests(unittest.TestCase):
         report = check_accounts_readonly(env=FULL_ENV, transport=t, settings=Settings())
         self.assertEqual(report["checked_count"], 3)
         self.assertEqual(report["platforms"]["threads"]["identity"]["username"], "threads_user")
-        self.assertEqual(report["platforms"]["instagram"]["identity"]["account_type"], "BUSINESS")
+        self.assertEqual(report["platforms"]["instagram"]["identity"]["username"], "ig_user")
         self.assertEqual(report["platforms"]["instagram"]["publishing_limit"]["quota_usage"], 2)
         self.assertEqual(report["platforms"]["facebook"]["identity"]["id"], "page-1")
         dumped = json.dumps(report, ensure_ascii=False)
