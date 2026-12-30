@@ -778,6 +778,23 @@ class ClientPayloadTests(unittest.TestCase):
         self.assertEqual(call["form"]["published"], "true")
         self.assertEqual(client.required_permissions, ("pages_manage_posts", "pages_read_engagement", "pages_show_list"))
 
+    def test_facebook_publish_uses_page_token_and_page_photos_endpoint(self):
+        # Regression for the live 403 (#200) publish_actions error: publish must
+        # POST /{FB_PAGE_ID}/photos with the Page access token, never the
+        # deprecated user-level publish_actions or /me edge.
+        transport = FakeTransport(post_script=[{"id": "photo-1", "post_id": "page_1"}])
+        client = build_client("facebook", env=FULL_ENV, transport=transport, settings=Settings())
+        req = make_request("facebook", "https://pub.test/a.png")
+        result = client.publish(req)
+        self.assertEqual(result.remote_id, "page_1")
+        self.assertEqual(len(transport.calls), 1)
+        call = transport.calls[0]
+        self.assertTrue(call["url"].endswith("/v27.0/page-1/photos"))
+        self.assertNotIn("/me", call["url"])
+        self.assertNotIn("publish_actions", call["url"])
+        self.assertEqual(call["data"]["access_token"], "token-fb-secret")
+        self.assertEqual(call["data"]["published"], "true")
+
 
 class PreflightTests(unittest.TestCase):
     def _client(self, platform, transport=None):

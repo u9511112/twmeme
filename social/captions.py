@@ -28,14 +28,14 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
                   hashtag_limit: int = 5) -> str:
     """Compose a caption using only fields that exist on the row.
 
-    Missing OCR/description is omitted, not invented. The target link is
-    always appended so the post points back to the source page on tw-meme.com.
+    Social captions stay short: title + hashtags + link only. AI image
+    descriptions and OCR paragraphs are dropped, not invented. The target
+    link is always appended so the post points back to the source page on
+    tw-meme.com.
     """
     platform = platform.lower()
     limit = MAX_LEN.get(platform, 500)
     title = clean_title(candidate.title)
-    desc = _clean(candidate.description, 90)
-    ocr = _clean(candidate.ocr_text, 60)
     tags = hashtags(
         {
             "title": candidate.title,
@@ -48,22 +48,12 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
     tag_line = " ".join(f"#{t}" for t in tags)
     link = f"看更多迷因 👉 {site_base.rstrip('/')}/meme/{candidate.id}"
 
-    parts: list[str] = [title]
-    if desc and desc not in title:
-        parts.append(desc)
-    if ocr and ocr not in title and ocr not in desc:
-        parts.append(f"「{ocr}」")
-    parts.append(tag_line)
-    parts.append(link)
+    parts: list[str] = [title, tag_line, link]
 
-    caption = "\n\n".join(parts)
+    caption = "\n\n".join(p for p in parts if p)
     if len(caption) <= limit:
         return caption
 
-    # Trim the descriptive middle first, keep title, hashtags, and link.
-    compact = "\n\n".join(p for p in (title, tag_line, link) if p)
-    if len(compact) <= limit:
-        return compact
     short_link = f"{site_base.rstrip('/')}/meme/{candidate.id}"
     base = f"{_clean(title, max(10, limit - len(short_link) - 2))}\n{short_link}"
     return base[:limit]

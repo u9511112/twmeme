@@ -190,11 +190,13 @@ class CaptionTests(unittest.TestCase):
         self.assertNotIn("None", caption)
         self.assertIn("https://tw-meme.com/meme/m1", caption)
 
-    def test_present_ocr_and_description_included(self):
+    def test_ai_description_and_ocr_omitted_from_caption(self):
         c = make_candidate(ocr_text="今天不想上班", description="週一症候群")
         caption = build_caption(c, "facebook", "https://tw-meme.com")
-        self.assertIn("週一症候群", caption)
-        self.assertIn("「今天不想上班」", caption)
+        self.assertNotIn("週一症候群", caption)
+        self.assertNotIn("今天不想上班", caption)
+        self.assertTrue(caption.startswith("上班好累"))
+        self.assertIn("https://tw-meme.com/meme/m1", caption)
 
     def test_platform_limits_and_short_caption(self):
         long_title = "很長的標題" * 200
