@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # TWmeme social posting pipeline - daily cron entry.
 # Schedule: 20:00 Asia/Taipei = 19:00 Asia/Ho_Chi_Minh = 12:00 UTC (see crontab).
-# Safe by default: run-due WITHOUT --live only selects into pending_review and
-# previews publishing; it never posts. Live posting requires --live --ack-live
-# AND SOCIAL_LIVE_PUBLISH_ACK=YES_POST_TO_SOCIAL (not set).
+# Live posting is enabled (owner approved): run-due selects, auto-approves, and
+# publishes live. Requires --live --ack-live AND SOCIAL_LIVE_PUBLISH_ACK set.
 set -euo pipefail
 
 REPO_DIR="/home/ubuntu/twmeme-social"
@@ -13,6 +12,7 @@ LOG_DIR="${REPO_DIR}/logs"
 export TZ="Asia/Taipei"
 export PYTHONUTF8=1
 export SOCIAL_SQLITE_PATH="${DB_PATH}"
+export SOCIAL_LIVE_PUBLISH_ACK="YES_POST_TO_SOCIAL"
 
 mkdir -p "${LOG_DIR}"
 
@@ -23,7 +23,9 @@ cd "${REPO_DIR}"
 # Absolute venv python because "python" is not on PATH in cron.
 doppler run -- "${REPO_DIR}/.venv/bin/python" -m social.cli run-due \
   --db "${DB_PATH}" \
-  --dry-run \
+  --live \
+  --ack-live \
+  --auto-approve \
   --verify-media \
   --json >> "${LOG_DIR}/social-cron.log" 2>&1
 
