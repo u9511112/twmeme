@@ -32,6 +32,42 @@ class FacebookPageClient(PlatformClient):
         version = self.settings.graph_version
         return f"{self.settings.graph_base_url.rstrip('/')}/{version}/{page_id}/{suffix}"
 
+    def _resolve_page_access_token(self) -> str:
+        """Resolve the Page access token for POST /{page}/photos.
+
+        FB_PAGE_ACCESS_TOKEN is often a System User token. POSTing /photos with a
+        non-Page token fails with the deprecated `publish_actions` error, so the
+        Page token is first resolved via GET /{page-id}?fields=access_token. The
+        exchange is a read-only GET (safe to retry, never ambiguous): the photo
+        POST has not happened yet. Only the /photos POST is ambiguity-prone.
+        """
+        token = self._cred("FB_PAGE_ACCESS_TOKEN")
+        page_id = self._cred("FB_PAGE_ID")
+        version = self.settings.graph_version
+        url = (f"{self.settings.graph_base_url.rstrip('/')}/{version}/{page_id}"
+               f"?fields=access_token&access_token={token}")
+        try:
+            data = self.transport.get_json(url, self.settings.request_timeout_seconds)
+        except HttpTransportError as e:
+            raise PlatformError(
+                f"facebook publish: failed to resolve Page access token (HTTP {e.status})",
+                status=e.status, retryable=True, ambiguous=False,
+                code="page_token_resolve",
+            ) from e
+        except NetworkTransportError as e:
+            raise PlatformError(
+                f"facebook publish: failed to resolve Page access token: {e}",
+                retryable=True, ambiguous=False, code="page_token_resolve",
+            ) from e
+        page_token = str((data or {}).get("access_token") or "").strip()
+        if not page_token:
+            raise PlatformError(
+                "facebook publish: no Page access_token returned; "
+                "grant the System User a role on the Page (pages_manage_posts)",
+                retryable=False, ambiguous=False, code="page_token_missing",
+            )
+        return page_token
+
     def dry_run_payload(self, req: PlatformRequest) -> dict:
         self.validate_request(req)
         version = self.settings.graph_version
@@ -60,7 +96,7 @@ class FacebookPageClient(PlatformClient):
     def publish(self, req: PlatformRequest, *, existing_container_id: str | None = None,
                 on_container=None) -> PublishResult:
         self.validate_request(req)
-        token = self._cred("FB_PAGE_ACCESS_TOKEN")
+        token = self._resolve_page_access_token()
         url = self._endpoint("photos")
         data = {"url": req.image_url, "caption": req.caption,
                 "published": "true", "access_token": token}

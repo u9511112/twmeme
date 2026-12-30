@@ -132,6 +132,9 @@ class SimulationTransport:
             if self.ig_checks == 1:
                 return {"status_code": "IN_PROGRESS", "status": "In Progress"}
             return {"status_code": "FINISHED", "status": "Finished"}
+        if qs.get("fields") == ["access_token"]:
+            # Facebook Page access-token resolution from the Page edge.
+            return {"id": "sim-page-id", "access_token": "sim-page-token"}
         raise AssertionError(f"unexpected GET {url}")
 
 

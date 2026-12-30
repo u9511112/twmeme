@@ -76,6 +76,10 @@ class FakeTransport:
             return {"status_code": "FINISHED", "status": "Finished"}
         if "/thc-" in decoded or "error_message" in decoded:
             return {"status": "FINISHED"}
+        if "fields=access_token" in decoded:
+            # Page access-token resolution: returns a distinct Page token that
+            # POST /{page}/photos must use (not the System User token).
+            return {"access_token": "page-token-1"}
         return {}
 
     def head(self, url, timeout):
@@ -779,21 +783,37 @@ class ClientPayloadTests(unittest.TestCase):
         self.assertEqual(client.required_permissions, ("pages_manage_posts", "pages_read_engagement", "pages_show_list"))
 
     def test_facebook_publish_uses_page_token_and_page_photos_endpoint(self):
-        # Regression for the live 403 (#200) publish_actions error: publish must
-        # POST /{FB_PAGE_ID}/photos with the Page access token, never the
+        # Regression for the live 403 (#200) publish_actions error: the
+        # System User token must be exchanged for the Page access token, and
+        # publish must POST /{FB_PAGE_ID}/photos with that Page token, never the
         # deprecated user-level publish_actions or /me edge.
         transport = FakeTransport(post_script=[{"id": "photo-1", "post_id": "page_1"}])
         client = build_client("facebook", env=FULL_ENV, transport=transport, settings=Settings())
         req = make_request("facebook", "https://pub.test/a.png")
         result = client.publish(req)
         self.assertEqual(result.remote_id, "page_1")
+        # First a read-only GET resolves the Page token from the Page edge.
+        self.assertEqual(len(transport.get_json_calls), 1)
+        self.assertIn("fields=access_token", urllib.parse.unquote(transport.get_json_calls[0]["url"]))
         self.assertEqual(len(transport.calls), 1)
         call = transport.calls[0]
         self.assertTrue(call["url"].endswith("/v27.0/page-1/photos"))
         self.assertNotIn("/me", call["url"])
         self.assertNotIn("publish_actions", call["url"])
-        self.assertEqual(call["data"]["access_token"], "token-fb-secret")
+        # The POST uses the resolved Page token, not the System User token.
+        self.assertEqual(call["data"]["access_token"], "page-token-1")
+        self.assertNotEqual(call["data"]["access_token"], FULL_ENV["FB_PAGE_ACCESS_TOKEN"])
         self.assertEqual(call["data"]["published"], "true")
+
+    def test_facebook_publish_missing_page_token_is_not_ambiguous(self):
+        transport = FakeTransport(post_script=[{"id": "x"}])
+        transport.get_json = lambda url, timeout: {}  # no access_token returned
+        client = build_client("facebook", env=FULL_ENV, transport=transport, settings=Settings())
+        with self.assertRaises(PlatformError) as ctx:
+            client.publish(make_request("facebook", "https://pub.test/a.png"))
+        self.assertEqual(ctx.exception.code, "page_token_missing")
+        self.assertFalse(ctx.exception.ambiguous)
+        self.assertEqual(transport.calls, [])  # never POSTed without a Page token
 
 
 class PreflightTests(unittest.TestCase):
