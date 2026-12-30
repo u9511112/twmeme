@@ -52,3 +52,9 @@ web/sitemap.xml
 web-adult/
 scraper/scrape_local.log
 scraper/pipeline.log
+
+# Social posting pipeline runtime state (local SQLite queue + logs)
+social_state.db
+social_state.db-wal
+social_state.db-shm
+logs/
