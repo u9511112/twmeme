@@ -53,16 +53,22 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
         link = "看更多迷因 👉 連結在個人檔案 (Link in bio)"
     else:  # threads and others
         link = f"看更多迷因 👉 {site_base.rstrip('/')}/meme/{candidate.id}"
-
-    parts: list[str] = [title, tag_line, link]
-
+    
+    # Calculate suffix first, then truncate title to fit
+    suffix = link if platform != "facebook" else ""
+    available_for_title = max(10, limit - len(suffix) - 2)
+    cleaned_title = _clean(title, available_for_title)
+    
+    parts: list[str] = [cleaned_title, tag_line]
+    if platform != "facebook":
+        parts.append(link)
+    
     caption = "\n\n".join(p for p in parts if p)
     if len(caption) <= limit:
         return caption
-
-    short_link = f"{site_base.rstrip('/')}/meme/{candidate.id}" if platform != "facebook" else ""
-    base = f"{_clean(title, max(10, limit - len(short_link) - 2))}\n{short_link}"
-    return base[:limit]
+    
+    # Final fallback: just truncate the whole caption to limit
+    return caption[:limit]
 
 
 def build_captions(candidate: Candidate, site_base: str) -> dict[str, str]:

@@ -211,7 +211,7 @@ class Publisher:
             # For Facebook: post link as first comment on success
             if post.platform == "facebook":
                 try:
-                    site_base = str(self.settings.site_base_url or "https://tw-meme.com").rstrip("/")
+                    site_base = str(self.settings.site_base or "https://tw-meme.com").rstrip("/")
                     meme_link = f"{site_base}/meme/{post.meme_id}"
                     client.post_comment(result.remote_id, meme_link)
                 except Exception as ce:

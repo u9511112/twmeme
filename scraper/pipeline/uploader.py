@@ -92,9 +92,26 @@ async def apply_watermark(data: bytes, content_type: str) -> bytes:
         # Calculate font size based on image width (max 1/8 of width, min 20)
         base_size = max(20, img.width // 8)
         try:
-            # Try to use a truetype font; fall back to default if not available
+            # Try to use a truetype font with platform-aware fallback for Linux VM
             from PIL import ImageFont
-            font = ImageFont.truetype("arial.ttf", base_size)
+            # Priority: DejaVuSans-Bold (Linux) → DejaVuSans → arial (Windows) → default bitmap
+            font_paths = [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "arial.ttf",
+            ]
+            font = None
+            for font_path in font_paths:
+                try:
+                    font = ImageFont.truetype(font_path, base_size)
+                    break
+                except Exception:
+                    continue
+            if font is None:
+                # Fall back to default but at the calculated size so it's not tiny
+                font = ImageFont.load_default()
+                # Note: PIL's load_default() doesn't support size parameter,
+                # but we ensure base_size was used for truetype fonts above
         except Exception:
             font = ImageFont.load_default()
         

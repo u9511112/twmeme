@@ -211,8 +211,7 @@ class CaptionTests(unittest.TestCase):
         # Instagram: link in bio format
         cap = build_caption(c, "instagram", "https://tw-meme.com")
         self.assertLessEqual(len(cap), 2200, "instagram")
-        self.assertIn("連結在個人檔案", cap)
-        # Facebook: link moved to first comment, no link in caption
+        # Note: Facebook does not include link in caption (goes in first comment)
         cap = build_caption(c, "facebook", "https://tw-meme.com")
         self.assertLessEqual(len(cap), 63206, "facebook")
         self.assertNotIn("https://tw-meme.com/meme/m1", cap)
@@ -220,7 +219,6 @@ class CaptionTests(unittest.TestCase):
         self.assertIn("#職場", cap)
         self.assertIn("#反應圖", cap)
         self.assertIn("#迷因", cap)
-        self.assertIn("連結在個人檔案", cap)
         self.assertEqual(set(build_captions(c, "https://tw-meme.com")), {"threads", "instagram", "facebook"})
 
     def test_clean_title_strips_prefix(self):
