@@ -60,9 +60,13 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
     if len(caption) <= limit:
         return caption
 
-    short_link = f"{site_base.rstrip('/')}/meme/{candidate.id}" if platform != "facebook" else ""
-    base = f"{_clean(title, max(10, limit - len(short_link) - 2))}\n{short_link}"
-    return base[:limit]
+    tail = "\n\n".join(p for p in (tag_line, link) if p)
+    if not tail:
+        return _clean(title, limit)
+    title_room = limit - len(tail) - 2
+    if title_room < 10:
+        return tail[:limit]
+    return f"{_clean(title, title_room)}\n\n{tail}"[:limit]
 
 
 def build_captions(candidate: Candidate, site_base: str) -> dict[str, str]:

@@ -566,7 +566,8 @@ class PublisherTests(unittest.TestCase):
         )["facebook"]
         self.assertEqual(r["posted"], 1)
         self.assertEqual(r["deferred_daily_limit"], 1)
-        self.assertEqual(transport.post_calls, 1)
+        # One photo publish + one first-comment link post.
+        self.assertEqual(transport.post_calls, 2)
         statuses = {p.id: p.status for p in self.store.list_posts()}
         self.assertEqual(statuses["p1"], "posted")
         self.assertEqual(statuses["p2"], "approved")

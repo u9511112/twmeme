@@ -192,6 +192,15 @@ class Publisher:
 
         req = _post_request(post, title=str(post.meta.get("title") or ""))
         try:
+            from .watermark import prepare_posting_image
+            wm_url, wm_applied = prepare_posting_image(
+                req.image_url, post.meme_id, env=self.env,
+            )
+            if wm_applied:
+                req.image_url = wm_url
+        except Exception as wm_exc:  # watermark must never block posting
+            logger.warning("Watermark prep skipped for %s: %s", post.id, wm_exc)
+        try:
             client.preflight_media(req)
             result = client.publish(
                 req,
@@ -211,7 +220,7 @@ class Publisher:
             # For Facebook: post link as first comment on success
             if post.platform == "facebook":
                 try:
-                    site_base = str(self.settings.site_base_url or "https://tw-meme.com").rstrip("/")
+                    site_base = str(self.settings.site_base or "https://tw-meme.com").rstrip("/")
                     meme_link = f"{site_base}/meme/{post.meme_id}"
                     client.post_comment(result.remote_id, meme_link)
                 except Exception as ce:

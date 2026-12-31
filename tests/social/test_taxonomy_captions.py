@@ -220,7 +220,7 @@ class CaptionTests(unittest.TestCase):
         self.assertIn("#職場", cap)
         self.assertIn("#反應圖", cap)
         self.assertIn("#迷因", cap)
-        self.assertIn("連結在個人檔案", cap)
+        self.assertNotIn("連結在個人檔案", cap)
         self.assertEqual(set(build_captions(c, "https://tw-meme.com")), {"threads", "instagram", "facebook"})
 
     def test_clean_title_strips_prefix(self):
