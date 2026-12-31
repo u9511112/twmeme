@@ -30,8 +30,7 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
 
     Social captions stay short: title + hashtags + link only. AI image
     descriptions and OCR paragraphs are dropped, not invented. The target
-    link is always appended so the post points back to the source page on
-    tw-meme.com.
+    link is handled per-platform.
     """
     platform = platform.lower()
     limit = MAX_LEN.get(platform, 500)
@@ -46,7 +45,14 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
         max_tags=hashtag_limit,
     )
     tag_line = " ".join(f"#{t}" for t in tags)
-    link = f"看更多迷因 👉 {site_base.rstrip('/')}/meme/{candidate.id}"
+
+    # Platform-specific link handling
+    if platform == "facebook":
+        link = ""  # Link goes in first comment
+    elif platform == "instagram":
+        link = "看更多迷因 👉 連結在個人檔案 (Link in bio)"
+    else:  # threads and others
+        link = f"看更多迷因 👉 {site_base.rstrip('/')}/meme/{candidate.id}"
 
     parts: list[str] = [title, tag_line, link]
 
@@ -54,7 +60,7 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
     if len(caption) <= limit:
         return caption
 
-    short_link = f"{site_base.rstrip('/')}/meme/{candidate.id}"
+    short_link = f"{site_base.rstrip('/')}/meme/{candidate.id}" if platform != "facebook" else ""
     base = f"{_clean(title, max(10, limit - len(short_link) - 2))}\n{short_link}"
     return base[:limit]
 

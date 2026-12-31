@@ -18,6 +18,8 @@ import asyncio
 import logging
 import os
 import uuid
+from PIL import Image, ImageDraw
+import io
 
 import aiohttp
 import asyncpg
@@ -76,6 +78,64 @@ async def close_client(client: dict) -> None:
         client["pool"] = None
 
 
+async def apply_watermark(data: bytes, content_type: str) -> bytes:
+    """
+    Apply semi-transparent tw-meme.com watermark to bottom-right of image.
+    Works for JPEG/PNG/WebP. Returns modified image bytes.
+    """
+    try:
+        img = Image.open(io.BytesIO(data)).convert("RGBA")
+        
+        # Create watermark text
+        watermark_text = "tw-meme.com"
+        
+        # Calculate font size based on image width (max 1/8 of width, min 20)
+        base_size = max(20, img.width // 8)
+        try:
+            # Try to use a truetype font; fall back to default if not available
+            from PIL import ImageFont
+            font = ImageFont.truetype("arial.ttf", base_size)
+        except Exception:
+            font = ImageFont.load_default()
+        
+        # Calculate text size
+        bbox = font.getbbox(watermark_text)
+        text_width = bbox[2] - bbox[0]
+        text_height = bbox[3] - bbox[1]
+        
+        # Position: bottom-right with 10px margin
+        margin = 10
+        x = img.width - text_width - margin
+        y = img.height - text_height - margin
+        
+        # Create transparent layer
+        layer = Image.new("RGBA", img.size, (255, 255, 255, 0))
+        draw = ImageDraw.Draw(layer)
+        
+        # Draw watermark text with semi-transparent white (alpha=128)
+        draw.text((x, y), watermark_text, font=font, fill=(255, 255, 255, 128))
+        
+        # Composite onto original image
+        watermarked = Image.alpha_composite(img, layer)
+        
+        # Save to bytes
+        output = io.BytesIO()
+        
+        # Preserve original format if possible
+        orig_fmt = content_type.split("/")[-1].split(";")[0].strip().upper()
+        if orig_fmt in ("PNG", "JPEG", "WEBP"):
+            fmt = orig_fmt
+        else:
+            fmt = "PNG"
+        
+        watermarked.convert("RGB").save(output, format=fmt)
+        result = output.getvalue()
+        
+        return result
+    except Exception as e:
+        logger = logging.getLogger(__name__)
+        logger.warning(f"Watermark failed: {e}, returning original data")
+        return data
 async def upload_media_to_storage(
     client: dict, media_url: str, meme_id: str, retries: int = 3
 ) -> tuple[str | None, bytes | None]:
@@ -109,6 +169,7 @@ async def upload_media_to_storage(
                         return None, None
                     content_type = r.content_type or "image/jpeg"
                     data = await r.read()
+                data = await apply_watermark(data, content_type)
 
             ext = content_type.split("/")[-1].split(";")[0].strip()
             if ext not in ("jpeg", "jpg", "png", "gif", "webp", "mp4", "webm", "mov"):

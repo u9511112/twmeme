@@ -132,3 +132,46 @@ class FacebookPageClient(PlatformClient):
             raise PlatformError("facebook publish: missing id in response",
                                 retryable=True, ambiguous=True, code="bad_response")
         return PublishResult(remote_id=remote_id, container_id=None, raw=result)
+    def post_comment(self, container_id: str, comment_text: str) -> dict:
+        """Post a comment on the published photo.
+
+        Facebook Graph API: POST /{page-id}/comments
+        Requires pages_manage_posts permission.
+        """
+        version = self.settings.graph_version
+        page_id = self._cred("FB_PAGE_ID")
+        url = (f"{self.settings.graph_base_url.rstrip('/')}/{version}/{page_id}/comments")
+        data = {
+            "message": comment_text,
+            "access_token": self._resolve_page_access_token(),
+        }
+        try:
+            result = self.transport.post_form(url, data, self.settings.request_timeout_seconds)
+            return result
+        except HttpTransportError as e:
+            message = (e.message or "")
+            if '"code":4' in message or '"code":17' in message or '"code":32' in message:
+                raise PlatformError(f"facebook comment: rate limited (HTTP {e.status})",
+                                    status=e.status, retryable=True, ambiguous=False,
+                                    code="rate_limited") from e
+            if e.status == 429:
+                raise PlatformError(
+                    f"facebook comment: HTTP 429", status=429,
+                    retryable=True, ambiguous=False, code="http_429",
+                ) from e
+            if e.status >= 500:
+                raise PlatformError(
+                    f"facebook comment: HTTP {e.status}",
+                    status=e.status, retryable=True, ambiguous=True,
+                    code=f"http_{e.status}",
+                ) from e
+            raise PlatformError(
+                f"facebook comment: HTTP {e.status}: {message}",
+                status=e.status, retryable=False, ambiguous=False,
+                code=f"http_{e.status}",
+            ) from e
+        except NetworkTransportError as e:
+            raise PlatformError(
+                f"facebook comment: network error: {e}",
+                retryable=True, ambiguous=True, code="network_error",
+            ) from e

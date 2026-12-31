@@ -181,14 +181,14 @@ class CaptionTests(unittest.TestCase):
         caption = build_caption(c, "threads", "https://tw-meme.com")
         self.assertTrue(caption.startswith("上班好累"))
         self.assertNotIn("「", caption)
-        self.assertIn("https://tw-meme.com/meme/m1", caption)
+        self.assertIn("看更多迷因 👉 https://tw-meme.com/meme/m1", caption)
         self.assertIn("#台灣迷因", caption)
 
     def test_missing_ocr_and_description_omitted_not_invented(self):
         c = make_candidate(ocr_text="", description="")
         caption = build_caption(c, "instagram", "https://tw-meme.com/")
         self.assertNotIn("None", caption)
-        self.assertIn("https://tw-meme.com/meme/m1", caption)
+        self.assertIn("連結在個人檔案", caption)
 
     def test_ai_description_and_ocr_omitted_from_caption(self):
         c = make_candidate(ocr_text="今天不想上班", description="週一症候群")
@@ -196,16 +196,31 @@ class CaptionTests(unittest.TestCase):
         self.assertNotIn("週一症候群", caption)
         self.assertNotIn("今天不想上班", caption)
         self.assertTrue(caption.startswith("上班好累"))
-        self.assertIn("https://tw-meme.com/meme/m1", caption)
+        # Facebook: link goes in first comment, not in caption
+        self.assertNotIn("https://tw-meme.com/meme/m1", caption)
+        self.assertIn("#台灣迷因", caption)
 
     def test_platform_limits_and_short_caption(self):
         long_title = "很長的標題" * 200
         c = make_candidate(title=long_title, description="說明" * 100, ocr_text="字" * 100,
                            tags=["反應圖", "職場"])
-        for platform, limit in (("threads", 500), ("instagram", 2200), ("facebook", 63206)):
-            cap = build_caption(c, platform, "https://tw-meme.com")
-            self.assertLessEqual(len(cap), limit, platform)
-            self.assertIn("https://tw-meme.com/meme/m1", cap)
+        # Threads: keeps direct link + punchy one-liner
+        cap = build_caption(c, "threads", "https://tw-meme.com")
+        self.assertLessEqual(len(cap), 500, "threads")
+        self.assertIn("https://tw-meme.com/meme/m1", cap)
+        # Instagram: link in bio format
+        cap = build_caption(c, "instagram", "https://tw-meme.com")
+        self.assertLessEqual(len(cap), 2200, "instagram")
+        self.assertIn("連結在個人檔案", cap)
+        # Facebook: link moved to first comment, no link in caption
+        cap = build_caption(c, "facebook", "https://tw-meme.com")
+        self.assertLessEqual(len(cap), 63206, "facebook")
+        self.assertNotIn("https://tw-meme.com/meme/m1", cap)
+        self.assertIn("#台灣迷因", cap)
+        self.assertIn("#職場", cap)
+        self.assertIn("#反應圖", cap)
+        self.assertIn("#迷因", cap)
+        self.assertIn("連結在個人檔案", cap)
         self.assertEqual(set(build_captions(c, "https://tw-meme.com")), {"threads", "instagram", "facebook"})
 
     def test_clean_title_strips_prefix(self):

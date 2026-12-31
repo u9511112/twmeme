@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -13,6 +15,8 @@ from .models import (
 )
 from .platforms import build_client
 from .store import QueueStore
+
+logger = logging.getLogger(__name__)
 
 
 def _post_request(post: SocialPost, *, title: str = "") -> PlatformRequest:
@@ -204,6 +208,15 @@ class Publisher:
             self.store.record_attempt(
                 post.id, attempt_no, "posted", started_at=started, finished_at=finished,
             )
+            # For Facebook: post link as first comment on success
+            if post.platform == "facebook":
+                try:
+                    site_base = str(self.settings.site_base_url or "https://tw-meme.com").rstrip("/")
+                    meme_link = f"{site_base}/meme/{post.meme_id}"
+                    client.post_comment(result.remote_id, meme_link)
+                except Exception as ce:
+                    logger.warning(f"Failed to post Facebook first comment for {post.id}: {ce}")
+            
             return {
                 "post_id": post.id, "meme_id": post.meme_id, "status": "posted",
                 "attempt": attempt_no, "remote_post_id": result.remote_id,
