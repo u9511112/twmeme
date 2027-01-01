@@ -181,8 +181,10 @@ class CaptionTests(unittest.TestCase):
         caption = build_caption(c, "threads", "https://tw-meme.com")
         self.assertTrue(caption.startswith("上班好累"))
         self.assertNotIn("「", caption)
-        self.assertIn("看更多迷因 👉 https://tw-meme.com/meme/m1", caption)
-        self.assertIn("#台灣迷因", caption)
+        # Threads: one-line hook + direct link only, no hashtags, no CTA copy
+        self.assertEqual(caption, "上班好累\nhttps://tw-meme.com/meme/m1")
+        self.assertNotIn("#", caption)
+        self.assertNotIn("看更多迷因", caption)
 
     def test_missing_ocr_and_description_omitted_not_invented(self):
         c = make_candidate(ocr_text="", description="")
@@ -208,6 +210,8 @@ class CaptionTests(unittest.TestCase):
         cap = build_caption(c, "threads", "https://tw-meme.com")
         self.assertLessEqual(len(cap), 500, "threads")
         self.assertIn("https://tw-meme.com/meme/m1", cap)
+        self.assertNotIn("#", cap)
+        self.assertNotIn("看更多迷因", cap)
         # Instagram: link in bio format
         cap = build_caption(c, "instagram", "https://tw-meme.com")
         self.assertLessEqual(len(cap), 2200, "instagram")
@@ -222,6 +226,15 @@ class CaptionTests(unittest.TestCase):
         self.assertIn("#迷因", cap)
         self.assertNotIn("連結在個人檔案", cap)
         self.assertEqual(set(build_captions(c, "https://tw-meme.com")), {"threads", "instagram", "facebook"})
+
+    def test_threads_caption_drops_hashtags_and_cta(self):
+        c = make_candidate(title="當你發現今天星期五 #上班 #迷因", tags=["反應圖", "職場"])
+        cap = build_caption(c, "threads", "https://tw-meme.com/")
+        self.assertEqual(cap.count("\n"), 1)
+        self.assertEqual(cap.split("\n")[0], "當你發現今天星期五")
+        self.assertEqual(cap.split("\n")[1], "https://tw-meme.com/meme/m1")
+        self.assertNotIn("#", cap)
+        self.assertNotIn("看更多迷因", cap)
 
     def test_clean_title_strips_prefix(self):
         self.assertEqual(clean_title("[公告] 噪音"), "噪音")

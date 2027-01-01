@@ -131,6 +131,8 @@ class SocialPost:
     next_attempt_at: datetime | None = None
     remote_container_id: str | None = None
     remote_post_id: str | None = None
+    fb_comment_id: str | None = None
+    fb_comment_error: str | None = None
     last_error: str | None = None
     meta: dict = field(default_factory=dict)
     created_at: datetime | None = None

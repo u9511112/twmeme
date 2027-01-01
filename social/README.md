@@ -91,7 +91,7 @@ Graph API 最新版本為 **v27.0**（`META_GRAPH_VERSION` 預設值）。
 |---|---|---|---|---|
 | Threads | `THREADS_USER_ID`、`THREADS_ACCESS_TOKEN` | `threads_basic`、`threads_content_publish`（非測試者需 Advanced Access） | — | Threads user access token；Meta app 的 Threads API use case |
 | Instagram | `IG_USER_ID`、`IG_ACCESS_TOKEN` | 預設 Facebook Login flow：`instagram_basic`、`instagram_content_publish`、`pages_read_engagement`（非測試者需 Advanced Access）；若 `IG_API_BASE_URL=https://graph.instagram.com` 走 Instagram Login flow：只准用 `instagram_business_basic`、`instagram_business_content_publish`，不可混用 | — | 預設 Facebook Login flow：連結 IG professional account 的 Page access token（`graph.facebook.com/v27.0`）；app user 需對該連結粉專具 `MANAGE` 或 `CREATE_CONTENT` 任務，目標須為連結粉專的 IG 專業帳號。Instagram Login flow 用 Instagram User access token（`graph.instagram.com/v27.0`） |
-| Facebook 粉專 | `FB_PAGE_ID`、`FB_PAGE_ACCESS_TOKEN` | `pages_manage_posts`、`pages_read_engagement`、`pages_show_list` | `pages_manage_engagement` | Facebook Page access token；Facebook Login for Business |
+| Facebook 粉專 | `FB_PAGE_ID`、`FB_PAGE_ACCESS_TOKEN` | `pages_manage_posts`、`pages_read_engagement`、`pages_show_list`、`pages_manage_engagement`（第一則留言必需） | `pages_read_user_content` | Facebook Page access token；Facebook Login for Business |
 
 - 官方 API base：Threads `https://graph.threads.com/v1.0`；Instagram／Facebook `https://graph.facebook.com/v27.0`，版本可用 `META_GRAPH_VERSION` 覆寫。
 - 目前狀態：本機 repo 根與 `scraper/.env`、四個設定檔、GitHub 均**沒有**任何 Meta 憑證，`SOCIAL_LIVE_PUBLISH_ACK` 未設。Doppler 專案 `twmeme` 存在，但本機現有 token 無權限讀取（`Doppler Error: This token does not have access to requested project 'twmeme'`），不可輸出任何 token 值。

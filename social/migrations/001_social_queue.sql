@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS social_posts (
   next_attempt_at       TEXT,
   remote_container_id   TEXT,
   remote_post_id        TEXT,
+  fb_comment_id         TEXT,
+  fb_comment_error      TEXT,
   last_error            TEXT,
   meta_json             TEXT NOT NULL DEFAULT '{}',
   created_at            TEXT NOT NULL,

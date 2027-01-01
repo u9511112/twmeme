@@ -56,6 +56,22 @@ else:
 print("[queue-status]")
 for row in conn.execute("SELECT status, COUNT(*) AS n FROM social_posts GROUP BY status ORDER BY status"):
     print(f"  {row['status']:<22} {row['n']}")
+# Facebook first-comment health: comment missing or failed on posted FB rows.
+print("[fb-first-comment]")
+for row in conn.execute(
+    "SELECT id, meme_id, remote_post_id, fb_comment_id, fb_comment_error, posted_at "
+    "FROM social_posts WHERE platform = 'facebook' AND status = 'posted' "
+    "ORDER BY posted_at DESC LIMIT 10"
+):
+    cid = row["fb_comment_id"] or ""
+    err = row["fb_comment_error"] or ""
+    if cid:
+        state = f"OK comment_id={cid}"
+    elif err:
+        state = f"FAILED error={err}"
+    else:
+        state = "MISSING (no comment_id, no error)"
+    print(f"  {row['id']} posted={row['posted_at']} {state}")
 conn.close()
 PY
 

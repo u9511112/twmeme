@@ -132,24 +132,42 @@ class FacebookPageClient(PlatformClient):
             raise PlatformError("facebook publish: missing id in response",
                                 retryable=True, ambiguous=True, code="bad_response")
         return PublishResult(remote_id=remote_id, container_id=None, raw=result)
-    def post_comment(self, container_id: str, comment_text: str) -> dict:
-        """Post a comment on the published photo.
 
-        Facebook Graph API: POST /{page-id}/comments
-        Requires pages_manage_posts permission.
+    def post_comment(self, container_id: str, comment_text: str):
+        """Post a comment on the published photo as the Page.
+
+        Official docs (Pages API > Comments): POST /{page_post_id}/comments.
+        Posting to /{page-id}/comments is rejected with Graph error #100
+        ("Unsupported post request", subcode 33), which is why the first
+        comment never appeared. The author becomes the Page when a Page
+        access token is used; the token needs `pages_manage_engagement`
+        (error #200 when missing). Returns the comment id.
         """
         version = self.settings.graph_version
-        page_id = self._cred("FB_PAGE_ID")
-        url = (f"{self.settings.graph_base_url.rstrip('/')}/{version}/{page_id}/comments")
+        post_id = str(container_id or "").strip()
+        if not post_id:
+            raise PlatformError("facebook comment: missing post id", code="missing_post_id")
+        url = f"{self.settings.graph_base_url.rstrip('/')}/{version}/{post_id}/comments"
         data = {
             "message": comment_text,
             "access_token": self._resolve_page_access_token(),
         }
         try:
             result = self.transport.post_form(url, data, self.settings.request_timeout_seconds)
-            return result
+            comment_id = str((result or {}).get("id") or "").strip()
+            if not comment_id:
+                raise PlatformError("facebook comment: missing id in response",
+                                    retryable=True, code="bad_response")
+            return comment_id
         except HttpTransportError as e:
             message = (e.message or "")
+            if '"code":200' in message or "(#200)" in message:
+                raise PlatformError(
+                    "facebook comment: permission denied (#200); grant the System User "
+                    "pages_manage_engagement and MODERATE page task",
+                    status=e.status, retryable=False, ambiguous=False,
+                    code="fb_comment_permission",
+                ) from e
             if '"code":4' in message or '"code":17' in message or '"code":32' in message:
                 raise PlatformError(f"facebook comment: rate limited (HTTP {e.status})",
                                     status=e.status, retryable=True, ambiguous=False,
@@ -160,8 +178,9 @@ class FacebookPageClient(PlatformClient):
                     retryable=True, ambiguous=False, code="http_429",
                 ) from e
             if e.status >= 500:
+                # 5xx may have created the comment; verify before retrying.
                 raise PlatformError(
-                    f"facebook comment: HTTP {e.status}",
+                    f"facebook comment: HTTP {e.status} (comment may exist; verify manually)",
                     status=e.status, retryable=True, ambiguous=True,
                     code=f"http_{e.status}",
                 ) from e

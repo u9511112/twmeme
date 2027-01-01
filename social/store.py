@@ -15,8 +15,18 @@ MIGRATION_PATH = Path(__file__).parent / "migrations" / "001_social_queue.sql"
 _UPDATABLE = {
     "status", "caption", "image_url", "target_url", "score", "reason",
     "scheduled_for", "attempts", "max_attempts", "next_attempt_at",
-    "remote_container_id", "remote_post_id", "last_error", "posted_at",
-    "updated_at", "run_date", "labels_json", "missing_fields_json", "meta_json",
+    "remote_container_id", "remote_post_id", "fb_comment_id", "fb_comment_error",
+    "last_error", "posted_at", "updated_at", "run_date", "labels_json",
+    "missing_fields_json", "meta_json",
+}
+
+# Columns added after the first release. SQLite cannot add them via the
+# idempotent CREATE TABLE, so migrate() ALTERs old databases in place.
+_ADDED_COLUMNS = {
+    "social_posts": (
+        ("fb_comment_id", "TEXT"),
+        ("fb_comment_error", "TEXT"),
+    ),
 }
 _BACKLOG_STATUSES = (
     "pending_review", "approved", "publishing", "retry_wait", "verify_required",
@@ -65,6 +75,19 @@ class QueueStore:
     def migrate(self) -> None:
         sql = MIGRATION_PATH.read_text(encoding="utf-8")
         self.conn.executescript(sql)
+        # Backfill columns added after the initial release so old queue files
+        # (e.g. the VM's social_state.db) keep working without a manual step.
+        for table, columns in _ADDED_COLUMNS.items():
+            existing = {
+                r["name"] for r in self.conn.execute(
+                    f"PRAGMA table_info({table})"
+                ).fetchall()
+            }
+            for col, decl in columns:
+                if col not in existing:
+                    self.conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col} {decl}"
+                    )
         self.conn.commit()
 
     def close(self) -> None:
@@ -97,6 +120,8 @@ class QueueStore:
             next_attempt_at=_dt(d.get("next_attempt_at")),
             remote_container_id=d.get("remote_container_id"),
             remote_post_id=d.get("remote_post_id"),
+            fb_comment_id=d.get("fb_comment_id"),
+            fb_comment_error=d.get("fb_comment_error"),
             last_error=d.get("last_error"),
             meta=json.loads(d.get("meta_json") or "{}"),
             created_at=_dt(d.get("created_at")),
@@ -117,8 +142,9 @@ class QueueStore:
                       status, caption, image_url, target_url, idempotency_key, score,
                       labels_json, missing_fields_json, reason, scheduled_for,
                       attempts, max_attempts, next_attempt_at, remote_container_id,
-                      remote_post_id, last_error, meta_json, created_at, updated_at, posted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      remote_post_id, fb_comment_id, fb_comment_error, last_error,
+                      meta_json, created_at, updated_at, posted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         post.id, post.platform, post.meme_id, post.meme_phash,
@@ -129,7 +155,8 @@ class QueueStore:
                         json.dumps(post.missing_fields, ensure_ascii=False),
                         post.reason, _iso(post.scheduled_for), post.attempts, post.max_attempts,
                         _iso(post.next_attempt_at), post.remote_container_id,
-                        post.remote_post_id, post.last_error,
+                        post.remote_post_id, post.fb_comment_id, post.fb_comment_error,
+                        post.last_error,
                         json.dumps(post.meta, ensure_ascii=False, sort_keys=True, default=str),
                         now, _iso(post.updated_at or post.created_at or datetime.now().astimezone()),
                         _iso(post.posted_at),
@@ -348,6 +375,17 @@ class QueueStore:
             (platform, _iso(before_date), *_BACKLOG_STATUSES),
         ).fetchone()
         return row is not None
+
+    def fb_posts_missing_comment(self, *, limit: int = 20) -> list[SocialPost]:
+        """Posted FB rows whose first comment is still missing (for backfill)."""
+        rows = self.conn.execute(
+            "SELECT * FROM social_posts WHERE platform = 'facebook' AND status = 'posted' "
+            "AND remote_post_id IS NOT NULL AND remote_post_id != '' "
+            "AND (fb_comment_id IS NULL OR fb_comment_id = '') "
+            "ORDER BY posted_at DESC, id LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [self._row_to_post(r) for r in rows if r is not None]
 
     def list_runs(self, limit: int = 10) -> list[dict]:
         rows = self.conn.execute(

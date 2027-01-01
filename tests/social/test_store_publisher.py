@@ -629,6 +629,133 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(any("status_code" in unquote(u["url"])
                             for u in transport.get_json_calls))
 
+    def test_facebook_first_comment_posts_to_post_comments_and_records_id(self):
+        self.store.add_post(make_post("p1", platform="facebook", status="approved"))
+        transport = FakeTransport(post_script=[
+            {"id": "fb-photo-1", "post_id": "page_1_999"},
+            {"id": "12345_67890"},
+        ])
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("facebook",), NOW, dry_run=False,
+        )["facebook"]
+        self.assertEqual(r["posted"], 1)
+        self.assertEqual(transport.post_calls, 2)
+        photo, comment = transport.calls
+        self.assertTrue(photo["url"].endswith("/v27.0/page-1/photos"))
+        # Comment must target the published post id (not /{page-id}/comments).
+        self.assertTrue(comment["url"].endswith("/v27.0/page_1_999/comments"))
+        self.assertEqual(comment["data"]["message"], "https://tw-meme.com/meme/m1")
+        self.assertEqual(comment["data"]["access_token"], "page-token-1")
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "posted")
+        self.assertEqual(post.fb_comment_id, "12345_67890")
+        self.assertEqual(r["items"][0]["fb_comment"]["status"], "posted")
+        self.assertIsNone(post.fb_comment_error)
+        statuses = [a["status"] for a in self.store.attempts_for("p1")]
+        self.assertIn("comment_posted", statuses)
+
+    def test_facebook_first_comment_failure_is_recorded_not_silent(self):
+        self.store.add_post(make_post("p1", platform="facebook", status="approved"))
+        transport = FakeTransport(post_script=[
+            {"id": "fb-photo-1", "post_id": "page_1_999"},
+            HttpTransportError(403, '{"error":{"message":"(#200) You do not have sufficient permissions","code":200}}'),
+        ])
+        r = self._publisher(env=FULL_ENV, transport=transport).publish_due(
+            ("facebook",), NOW, dry_run=False,
+        )["facebook"]
+        self.assertEqual(r["posted"], 1)
+        post = self.store.get_post("p1")
+        self.assertEqual(post.status, "posted")
+        self.assertIsNone(post.fb_comment_id)
+        self.assertIn("fb_comment_permission", post.fb_comment_error)
+        self.assertIn("pages_manage_engagement", post.fb_comment_error)
+        attempts = self.store.attempts_for("p1")
+        failed = [a for a in attempts if a["status"] == "comment_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["http_status"], 403)
+        self.assertEqual(r["items"][0]["fb_comment"]["status"], "failed")
+
+    def test_facebook_first_comment_is_idempotent_across_runs(self):
+        self.store.add_post(make_post("p1", platform="facebook", status="approved"))
+        transport = FakeTransport(post_script=[
+            {"id": "fb-photo-1", "post_id": "page_1_999"},
+            {"id": "12345_67890"},
+        ])
+        pub = self._publisher(env=FULL_ENV, transport=transport)
+        pub.publish_due(("facebook",), NOW, dry_run=False)
+        self.assertEqual(transport.post_calls, 2)
+        # Next tick: post is no longer due and comment id is stored -> no POST.
+        pub.publish_due(("facebook",), NOW + timedelta(minutes=5), dry_run=False)
+        self.assertEqual(transport.post_calls, 2)
+        self.assertEqual(self.store.get_post("p1").fb_comment_id, "12345_67890")
+
+    def test_facebook_backfill_retries_missing_comment_once(self):
+        # A previously posted FB row with no comment id gets the link comment.
+        self.store.add_post(make_post(
+            "old", platform="facebook", status="posted", remote_post_id="page_1_old",
+            posted_at=NOW - timedelta(days=1), fb_comment_id=None,
+        ))
+        transport = FakeTransport(post_script=[{"id": "comment_old"}])
+        pub = self._publisher(env=FULL_ENV, transport=transport)
+        r = pub.publish_due(("facebook",), NOW, dry_run=False)["facebook"]
+        self.assertEqual(transport.post_calls, 1)
+        self.assertTrue(transport.calls[0]["url"].endswith("/v27.0/page_1_old/comments"))
+        self.assertEqual(self.store.get_post("old").fb_comment_id, "comment_old")
+        self.assertEqual(r["fb_comment_backfill"][0]["status"], "comment_posted")
+        # Second tick must not post again.
+        pub.publish_due(("facebook",), NOW + timedelta(minutes=5), dry_run=False)
+        self.assertEqual(transport.post_calls, 1)
+
+    def test_facebook_ambiguous_comment_failure_not_auto_retried(self):
+        self.store.add_post(make_post(
+            "old", platform="facebook", status="posted", remote_post_id="page_1_old",
+            posted_at=NOW - timedelta(days=1), fb_comment_id=None,
+        ))
+        transport = FakeTransport(post_script=[HttpTransportError(500, "oops")])
+        pub = self._publisher(env=FULL_ENV, transport=transport)
+        pub.publish_due(("facebook",), NOW, dry_run=False)
+        post = self.store.get_post("old")
+        self.assertIn("ambiguous", post.fb_comment_error)
+        # Subsequent tick skips it: a 5xx may have created the comment.
+        pub.publish_due(("facebook",), NOW + timedelta(minutes=5), dry_run=False)
+        self.assertEqual(transport.post_calls, 1)
+
+    def test_old_sqlite_without_comment_columns_is_migrated(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE social_posts (id TEXT PRIMARY KEY, platform TEXT NOT NULL, "
+                "meme_id TEXT NOT NULL, meme_phash TEXT NOT NULL, source_platform TEXT, "
+                "run_date TEXT NOT NULL, status TEXT NOT NULL, caption TEXT NOT NULL, "
+                "image_url TEXT NOT NULL, target_url TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, "
+                "score REAL NOT NULL DEFAULT 0, labels_json TEXT NOT NULL DEFAULT '{}', "
+                "missing_fields_json TEXT NOT NULL DEFAULT '[]', reason TEXT NOT NULL DEFAULT '', "
+                "scheduled_for TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, "
+                "next_attempt_at TEXT, remote_container_id TEXT, remote_post_id TEXT, last_error TEXT, "
+                "meta_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+                "posted_at TEXT, UNIQUE (platform, meme_id))"
+            )
+            conn.execute(
+                "INSERT INTO social_posts (id, platform, meme_id, meme_phash, run_date, status, "
+                "caption, image_url, target_url, idempotency_key, remote_post_id, created_at, "
+                "updated_at, posted_at) VALUES ('sp_old', 'facebook', 'm1', 'ph', '2026-12-31', "
+                "'posted', 'cap', 'https://pub.test/m1.jpg', 'https://tw-meme.com/meme/m1', "
+                "'facebook:m1', 'page_1_old', '2026-12-31T00:00:00+00:00', "
+                "'2026-12-31T00:00:00+00:00', '2026-12-31T12:00:00+00:00')"
+            )
+            conn.commit()
+            conn.close()
+            store = QueueStore(path)
+            try:
+                rows = store.fb_posts_missing_comment()
+                self.assertEqual([r.id for r in rows], ["sp_old"])
+                store.update_post("sp_old", fb_comment_id="c1")
+                self.assertEqual(store.get_post("sp_old").fb_comment_id, "c1")
+            finally:
+                store.close()
+
     def test_default_container_poll_schedule_uses_official_timing(self):
         self.store.add_post(make_post("p1", status="approved"))
         settings = Settings()  # defaults: 30s initial wait, 60s interval, 5 checks, 300s timeout

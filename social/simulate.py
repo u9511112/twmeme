@@ -67,6 +67,7 @@ class SimulationTransport:
             "ig_publish": 0,
             "ig_status": 0,
             "fb_photos": 0,
+            "fb_comments": 0,
         }
         self.urls: list[str] = []
         self.ig_always_published = ig_always_published
@@ -109,6 +110,10 @@ class SimulationTransport:
         if url.endswith("/photos"):
             self.calls["fb_photos"] += 1
             return {"id": "fb-photo-1", "post_id": "sim-page-id_1"}
+        if url.endswith("/comments"):
+            # FB first comment: POST /{page_post_id}/comments -> comment id.
+            self.calls["fb_comments"] += 1
+            return {"id": f"fb-comment-{self.calls['fb_comments']}"}
         raise AssertionError(f"unexpected POST {url}")
 
     def get_json(self, url, timeout):

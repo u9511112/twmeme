@@ -115,9 +115,18 @@ class Publisher:
             "posted_today_before_run": posted_today,
             "items": [],
         }
+        client = None
+        if due_posts or (platform == "facebook" and not dry_run):
+            client = self._client(platform)
+        if client is not None:
+            # Backfill first: earlier FB posts that went out without the link
+            # comment get one now (idempotent; rows with fb_comment_id skipped).
+            fill = self._fill_missing_fb_comments(client, platform, now, dry_run=dry_run)
+            if fill:
+                summary["fb_comment_backfill"] = fill
+                summary["items"].extend(fill)
         if not due_posts:
             return summary
-        client = self._client(platform)
         creds = client.credential_status()
         for post in due_posts:
             req = _post_request(post, title=str(post.meta.get("title") or ""))
@@ -182,6 +191,74 @@ class Publisher:
             summary["items"].append(outcome)
         return summary
 
+    def _fb_first_comment(self, client, post: SocialPost, now: datetime, *,
+                          attempt_no: int) -> dict:
+        """Post the tw-meme.com link as the Page's first comment on a FB post.
+
+        Idempotent: if `fb_comment_id` is already stored the comment exists and
+        nothing is sent again. Any failure is stored in `fb_comment_error` and
+        in the attempt ledger (never swallowed into a log line only).
+        """
+        if post.fb_comment_id:
+            return {"status": "skipped_exists", "fb_comment_id": post.fb_comment_id}
+        site_base = str(self.settings.site_base or "https://tw-meme.com").rstrip("/")
+        meme_link = f"{site_base}/meme/{post.meme_id}"
+        try:
+            comment_id = client.post_comment(str(post.remote_post_id or ""), meme_link)
+        except PlatformError as ce:
+            error_text = f"{ce.code or 'fb_comment_error'}: {ce}"[:1000]
+            if ce.ambiguous:
+                error_text += " (ambiguous: comment may exist; verify manually)"
+            logger.warning("Facebook first comment failed for %s: %s", post.id, error_text)
+            self.store.update_post(post.id, fb_comment_error=error_text, updated_at=now)
+            self.store.record_attempt(
+                post.id, attempt_no, "comment_failed", http_status=ce.status,
+                error=error_text, started_at=now, finished_at=now,
+            )
+            return {"status": "failed", "error": error_text, "code": ce.code}
+        except Exception as ce:  # last resort: still never silent
+            error_text = f"fb_comment_error: {type(ce).__name__}: {ce}"[:1000]
+            logger.warning("Facebook first comment failed for %s: %s", post.id, error_text)
+            self.store.update_post(post.id, fb_comment_error=error_text, updated_at=now)
+            self.store.record_attempt(
+                post.id, attempt_no, "comment_failed", error=error_text,
+                started_at=now, finished_at=now,
+            )
+            return {"status": "failed", "error": error_text, "code": "fb_comment_error"}
+        self.store.update_post(
+            post.id, fb_comment_id=str(comment_id), fb_comment_error=None, updated_at=now,
+        )
+        self.store.record_attempt(
+            post.id, attempt_no, "comment_posted", started_at=now, finished_at=now,
+        )
+        return {"status": "posted", "fb_comment_id": str(comment_id)}
+
+    def _fill_missing_fb_comments(self, client, platform: str, now: datetime, *,
+                                  dry_run: bool) -> list[dict]:
+        """Retry the first comment for earlier FB posts that posted without one.
+
+        Runs on every publish tick (before new due posts). A post that already
+        has `fb_comment_id` is never commented again; an ambiguous failure
+        (5xx / network after the POST) stops automatic retries for that row so
+        the comment is not duplicated. Only Facebook is affected.
+        """
+        if platform != "facebook" or dry_run:
+            return []
+        results: list[dict] = []
+        for post in self.store.fb_posts_missing_comment():
+            if not post.remote_post_id:
+                continue
+            # Ambiguous (5xx/network) means the comment may already exist on
+            # Facebook; never retry those automatically or we could duplicate it.
+            if post.fb_comment_error and "ambiguous" in post.fb_comment_error.lower():
+                continue
+            res = self._fb_first_comment(client, post, now, attempt_no=post.attempts + 1)
+            results.append({"post_id": post.id, "meme_id": post.meme_id,
+                            "status": "comment_" + res["status"],
+                            "fb_comment_id": res.get("fb_comment_id"),
+                            "error": res.get("error")})
+        return results
+
     def _attempt(self, client, post: SocialPost, now: datetime) -> dict:
         attempt_no = post.attempts + 1
         started = now
@@ -217,19 +294,17 @@ class Publisher:
             self.store.record_attempt(
                 post.id, attempt_no, "posted", started_at=started, finished_at=finished,
             )
-            # For Facebook: post link as first comment on success
+            comment = None
+            # For Facebook: post the site link as the first comment on success.
+            # Failures are recorded on the row; they never undo the publish.
             if post.platform == "facebook":
-                try:
-                    site_base = str(self.settings.site_base or "https://tw-meme.com").rstrip("/")
-                    meme_link = f"{site_base}/meme/{post.meme_id}"
-                    client.post_comment(result.remote_id, meme_link)
-                except Exception as ce:
-                    logger.warning(f"Failed to post Facebook first comment for {post.id}: {ce}")
-            
+                updated = self.store.get_post(post.id) or post
+                comment = self._fb_first_comment(client, updated, now, attempt_no=attempt_no)
             return {
                 "post_id": post.id, "meme_id": post.meme_id, "status": "posted",
                 "attempt": attempt_no, "remote_post_id": result.remote_id,
                 "container_id": result.container_id,
+                "fb_comment": comment,
             }
         except PlatformError as e:
             finished = now

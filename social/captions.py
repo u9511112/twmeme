@@ -24,16 +24,37 @@ def clean_title(title: str | None) -> str:
     return t or "今日迷因"
 
 
+def clean_oneshot(title: str | None) -> str:
+    """One-liner for Threads: drop bracket prefixes, trailing hashtags and
+    「看更多迷因」 noise. Keep the title's own words only (no invented copy)."""
+    t = clean_title(title)
+    t = re.sub(r"\s*#\S+", "", t).strip()
+    t = re.sub(r"看更多迷因\s*👉?", "", t).strip()
+    t = _clean(t, 100)
+    return t or "今日迷因"
+
+
 def build_caption(candidate: Candidate, platform: str, site_base: str, *,
                   hashtag_limit: int = 5) -> str:
     """Compose a caption using only fields that exist on the row.
 
-    Social captions stay short: title + hashtags + link only. AI image
-    descriptions and OCR paragraphs are dropped, not invented. The target
-    link is handled per-platform.
+    Threads: one-line hook + direct link, no hashtags, no 「看更多迷因」.
+    Facebook: title + hashtags (link goes in the first comment).
+    Instagram: title + hashtags + link-in-bio line.
+    AI image descriptions and OCR paragraphs are dropped, not invented.
     """
     platform = platform.lower()
     limit = MAX_LEN.get(platform, 500)
+    site = site_base.rstrip("/")
+
+    if platform == "threads":
+        hook = clean_oneshot(candidate.title)
+        link = f"{site}/meme/{candidate.id}"
+        caption = f"{hook}\n{link}"
+        if len(caption) > limit:
+            caption = f"{_clean(hook, max(10, limit - len(link) - 1))}\n{link}"
+        return caption[:limit]
+
     title = clean_title(candidate.title)
     tags = hashtags(
         {
@@ -51,8 +72,8 @@ def build_caption(candidate: Candidate, platform: str, site_base: str, *,
         link = ""  # Link goes in first comment
     elif platform == "instagram":
         link = "看更多迷因 👉 連結在個人檔案 (Link in bio)"
-    else:  # threads and others
-        link = f"看更多迷因 👉 {site_base.rstrip('/')}/meme/{candidate.id}"
+    else:  # others
+        link = f"看更多迷因 👉 {site}/meme/{candidate.id}"
 
     parts: list[str] = [title, tag_line, link]
 
